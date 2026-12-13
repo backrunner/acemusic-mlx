@@ -1,0 +1,5 @@
+/target
+/vendor/mlx-sdk
+.DS_Store
+.venvs/
+*.wav

@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/acemusic-mlx",
+    "crates/acemusic-daemon",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["BackRunner"]
+repository = "https://github.com/backrunner/acemusic-mlx"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
+rand = "0.8"
+dirs = "6"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"

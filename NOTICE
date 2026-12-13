@@ -1,0 +1,11 @@
+acemusic-mlx
+Copyright 2026 BackRunner
+
+This project provides a cleanroom native Rust + C++20/Metal (Apple MLX) inference
+engine and optimization runtime for ACE-Music-V1-Flash, shared between EndlessLo
+and Oxitone.
+
+Model Weights Notice:
+ACE Music v1 Flash model checkpoints (such as ACE-Music/ACE-Music-V1-Flash and
+quantized MLX derivatives) are subject to the ACE Music v1 Flash Community License
+Agreement, Copyright © 2026 TimeDomain, Inc. All Rights Reserved.
