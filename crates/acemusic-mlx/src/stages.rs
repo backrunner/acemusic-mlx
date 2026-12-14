@@ -235,7 +235,7 @@ fn parse_cot_plan(
     let parsed_bpm = given_bpm.or_else(|| kv.get("bpm").and_then(|s| s.parse::<f32>().ok()));
     let parsed_caption = kv
         .get("caption")
-        .filter(|s| s.len() >= 4 && s.to_ascii_lowercase() != "none")
+        .filter(|s| s.len() >= 4 && !s.eq_ignore_ascii_case("none"))
         .cloned()
         .or_else(|| Some(fallback_caption.to_string()));
     let parsed_keyscale = given_keyscale
@@ -454,6 +454,29 @@ pub fn run_generation_pipeline(
     tokenizers: &AceTokenizers,
     keep_models_resident: bool,
     req: &GenerationRequest,
+    on_progress: Option<&mut dyn FnMut(&str)>,
+    on_chunk: Option<&mut dyn FnMut(AudioStreamChunk)>,
+    is_cancelled: Option<&dyn Fn() -> bool>,
+) -> AceResult<GenerationOutput> {
+    run_pipeline(
+        mlx,
+        tokenizers,
+        keep_models_resident,
+        req,
+        None,
+        on_progress,
+        on_chunk,
+        is_cancelled,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_pipeline(
+    mlx: &NativeMlxHandle,
+    tokenizers: &AceTokenizers,
+    keep_models_resident: bool,
+    req: &GenerationRequest,
+    windowed_tail_room: Option<f32>,
     mut on_progress: Option<&mut dyn FnMut(&str)>,
     on_chunk: Option<&mut dyn FnMut(AudioStreamChunk)>,
     is_cancelled: Option<&dyn Fn() -> bool>,
@@ -464,7 +487,10 @@ pub fn run_generation_pipeline(
         .filter(|&s| s > 0)
         .unwrap_or_else(|| rand::thread_rng().gen_range(1..2_000_000_000));
     let target_dur = req.duration_seconds.clamp(4.0, 600.0);
-    let target_frames = ((target_dur * (FRAMES_PER_SECOND as f32)).floor() as usize).max(100);
+    // Keep the composition target separate from the safety limit. Raising
+    // the duration in the plan itself simply moves the unfinished phrase.
+    let max_dur = (target_dur + windowed_tail_room.unwrap_or_default().max(0.0)).min(600.0);
+    let target_frames = ((max_dur * (FRAMES_PER_SECOND as f32)).floor() as usize).max(100);
     let steps = (req.steps.max(2)) as i32;
 
     let clean_score = req
@@ -679,7 +705,10 @@ pub fn run_generation_pipeline(
         target_frames,
     };
 
-    let do_fast_stream = req.streaming_first_chunk && (keep_models_resident || target_frames >= 64);
+    let do_fast_stream = windowed_tail_room.is_none()
+        && req.streaming_first_chunk
+        && (keep_models_resident || target_frames >= 64);
+    let interleave = windowed_tail_room.is_some() && keep_models_resident;
 
     if !do_fast_stream {
         if let Some(p) = on_progress.as_deref_mut() {
@@ -688,7 +717,12 @@ pub fn run_generation_pipeline(
                 target_frames
             ));
         }
-        ms.sample_until(target_frames, mlx, &mut music_stats, is_cancelled)?;
+        let first_goal = if interleave {
+            target_frames.min(WINDOW_FRAMES)
+        } else {
+            target_frames
+        };
+        ms.sample_until(first_goal, mlx, &mut music_stats, is_cancelled)?;
         if ms.all_codes.is_empty() {
             return Err(AceError::Inference(
                 "ACE-Music-V1 LM emitted zero music tokens".into(),
@@ -887,7 +921,7 @@ pub fn run_generation_pipeline(
             }
         } else {
             let win_end = ms.all_codes.len().min(WINDOW_FRAMES);
-            let is_last = win_end == ms.all_codes.len();
+            let is_last = ms.lm_finished && win_end == ms.all_codes.len();
 
             if let Some(p) = on_progress.as_deref_mut() {
                 p(&format!(
@@ -934,7 +968,7 @@ pub fn run_generation_pipeline(
     let ttfa_sec = emitter.ttfa_sec;
     let total_music_frames = ms.all_codes.len();
 
-    let max_sample_frames = (target_dur * (SAMPLE_RATE as f32)).round() as usize;
+    let max_sample_frames = (max_dur * (SAMPLE_RATE as f32)).round() as usize;
     if full_pcm.len() > max_sample_frames * 2 {
         full_pcm.truncate(max_sample_frames * 2);
     }

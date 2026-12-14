@@ -1,6 +1,6 @@
 # `acemusic-mlx`
 
-Native **Rust + C++20/Metal (`libmlx`)** inference, optimization, and `<1s` first-window streaming engine for **ACE-Music-V1-Flash** on Apple Silicon (`aarch64-apple-darwin`), shared across **EndlessLo** and **[Oxitone](https://github.com/backrunner/oxitone)**.
+Native **Rust + C++20/Metal (`libmlx`)** inference and streaming engine for **ACE-Music-V1-Flash** on Apple Silicon (`aarch64-apple-darwin`), shared across **EndlessLo** and **[Oxitone](https://github.com/backrunner/oxitone)**.
 
 ## Key Optimizations
 
@@ -13,8 +13,10 @@ Native **Rust + C++20/Metal (`libmlx`)** inference, optimization, and `<1s` firs
 - **2B Flow-Matching DiT + 48 kHz Spectral Audio Decoder**:
   - True zero-copy bidirectional Gated DeltaNet scan (anti-causal time-flipped `conv1d` + `REVERSE=1` register scan with zero `[1, L, 2048]` gather copies), `ace_offset_rms_norm`, single-pass Refiner layers `18..23`, and dynamic unpadded sequence execution.
   - High-occupancy (`6.6 KB` threadgroup RAM -> `4×` core occupancy) portable M1–M5 `simdgroup_half8x8` 2D phase-fused transposed convolution + shortcut + `SnakeBeta` + zero-copy `complex64` GPU `irfft` + centered Hann overlap-add.
-- **`<1s` Bootstrap Micro-Window Streaming**:
-  - Emits the first `2.56 s` of playable 48 kHz stereo PCM right after the first `128` music tokens via an unpadded `[0, 128)` DiT micro-window (`~0.55–0.85 s` TTFA), seamlessly crossfading through a `[0, 512)` flow-locked bridge window onto `768`-frame steady-state windows.
+- **Streaming options**
+  - `generate_with_callbacks` with `streaming_first_chunk` enabled opens with 64 music frames and publishes the first 1.28 seconds of audio before expanding to 256 and then 768 frames.
+  - `generate_windowed` starts with a full 768-frame window, normally publishing 20.48 seconds and retaining 10.24 seconds for overlap. It interleaves language model sampling and rendering when both models can stay resident. Otherwise it samples the full sequence first.
+  - Pass `tail_room_seconds` to allow a natural ending beyond the planned duration, up to 600 seconds total. These are audio durations. Wall-clock latency depends on the model and hardware.
 - **ITU-R BS.1770-4 Loudness Mastering**:
   - Built-in 48 kHz K-weighted 400 ms gated integrated loudness normalization (`-16.0 LUFS` default) + exponential soft-knee true-peak limiting (`<= -1.0 dBTP`).
 

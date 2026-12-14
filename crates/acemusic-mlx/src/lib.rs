@@ -98,6 +98,29 @@ impl AceMusicEngine {
         )
     }
 
+    /// Stream full DiT windows from the start, without a short bootstrap.
+    /// The plan still asks for the original duration. Allow the LM to produce
+    /// an end token up to `tail_room_seconds` later (600 s total maximum).
+    /// On memory-constrained devices sample the entire LM sequence first.
+    pub fn generate_windowed(
+        &self,
+        req: &GenerationRequest,
+        tail_room_seconds: f32,
+        on_chunk: &mut dyn FnMut(AudioStreamChunk),
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> AceResult<GenerationOutput> {
+        stages::run_pipeline(
+            &self.mlx,
+            &self.tokenizers,
+            self.keep_resident,
+            req,
+            Some(tail_room_seconds),
+            None,
+            Some(on_chunk),
+            Some(is_cancelled),
+        )
+    }
+
     /// Generate a song with live progress strings, `<1s` streaming first-window PCM chunks,
     /// and instant cancellation support.
     pub fn generate_with_callbacks(
