@@ -24,65 +24,40 @@ namespace fs = std::filesystem;
 constexpr int DIT_WINDOW_FRAMES = 768;
 constexpr int DIT_LATENT_DIM = 128;
 
-// ---- Causal Text Tower (`prompt_encoder` & `lyrics_encoder`, hidden=1024) ---
+// ---- Causal BF16 Text Tower (`prompt_encoder` & `lyrics_encoder`, hidden=1024) ---
 
 struct TextTowerGdnLayer {
-    LinearWeight in_proj_qkvz; // [6144 + 2048 = 8192, 1024]
-    LinearWeight in_proj_ba;   // [16 + 16 = 32, 1024]
-    LinearWeight out_proj;     // [1024, 2048]
-    mx::array conv1d_weight{0.0f}; // [6144, 4, 1]
-    mx::array A_log{0.0f};         // [16]
-    mx::array dt_bias{0.0f};       // [16]
-    mx::array norm_weight{0.0f};   // [128] (direct scale w)
+    LinearWeight in_proj_qkvzba;   // fused [qkv(6144); z(2048); b(16); a(16)] -> [8224, 1024] BF16
+    LinearWeight out_proj;         // [1024, 2048] BF16
+    mx::array conv1d_weight_2d{0.0f}; // [6144, 4] BF16
+    mx::array A_log{0.0f};            // [16] BF16
+    mx::array dt_bias{0.0f};          // [16] BF16
+    mx::array norm_weight{0.0f};      // [128] BF16
 
-    mx::array forward(const mx::array& x) const {
-        int B = x.shape(0);
-        int S = x.shape(1);
-        auto qkvz = mx::split(in_proj_qkvz.forward(x), mx::Shape{6144}, -1);
-        auto qkv = qkvz[0];
-        auto z = mx::reshape(qkvz[1], {B, S, 16, 128});
-        auto ba = mx::split(in_proj_ba.forward(x), 2, -1);
-        const auto& b = ba[0];
-        const auto& a = ba[1];
-
-        auto padded = mx::pad(qkv, {{0, 0}, {3, 0}, {0, 0}});
-        auto conv_out = silu(mx::conv1d(padded, conv1d_weight, 1, 0, 1, 6144));
-        auto parts = mx::split(conv_out, mx::Shape{2048, 4096}, -1);
-        auto q_raw = mx::reshape(parts[0], {B, S, 16, 128});
-        auto k_raw = mx::reshape(parts[1], {B, S, 16, 128});
-        auto v = mx::reshape(parts[2], {B, S, 16, 128});
-
-        auto [q_norm, k_norm, decay_g, beta] =
-            metal_ops::fused_gdn_prep(q_raw, k_raw, a, b, A_log, dt_bias);
-        auto out_fp32 = metal_ops::bidir_gated_delta_scan(q_norm, k_norm, v, decay_g, beta, /*reverse=*/false);
-        auto gated = metal_ops::fused_gated_rmsnorm_silu(out_fp32, norm_weight, z, x.dtype());
-        return out_proj.forward(mx::reshape(gated, {B, S, 2048}));
+    mx::array forward(const mx::array& x_2d, const mx::array& zero_state) const {
+        int S = x_2d.shape(0);
+        auto qkvzba = in_proj_qkvzba.forward(x_2d); // [S, 8224] BF16
+        auto prep = metal_ops::fused_dit_conv4_gdn_prep(
+            qkvzba, conv1d_weight_2d, A_log, dt_bias, /*reverse_dir=*/false, S, /*need_refiner=*/false);
+        auto gdu = mx::fast::gated_delta_update(prep[0], prep[1], prep[2], prep[3], prep[4], zero_state);
+        auto gated = metal_ops::fused_gated_rmsnorm_silu_strided(
+            gdu[0], norm_weight, qkvzba, /*reverse_dir=*/false, S); // [S, 2048] BF16
+        return out_proj.forward(gated); // [S, 1024] BF16
     }
 };
 
 struct TextTowerFullAttnLayer {
-    LinearWeight qkv_proj; // [4096 + 512 + 512 = 5120, 1024]
-    LinearWeight o_proj;   // [1024, 2048]
-    mx::array q_norm{0.0f}; // OffsetRMSNorm [256]
-    mx::array k_norm{0.0f}; // OffsetRMSNorm [256]
+    LinearWeight qkv_proj; // [4096 + 512 + 512 = 5120, 1024] BF16
+    LinearWeight o_proj;   // [1024, 2048] BF16
+    mx::array q_norm{0.0f}; // OffsetRMSNorm [256] BF16
+    mx::array k_norm{0.0f}; // OffsetRMSNorm [256] BF16
 
-    mx::array forward(const mx::array& x) const {
-        int B = x.shape(0);
-        int L = x.shape(1);
-        auto qkv = mx::split(qkv_proj.forward(x), mx::Shape{4096, 4608}, -1);
-        auto qg = mx::split(mx::reshape(qkv[0], {B, L, 8, 512}), 2, -1);
-        auto q = metal_ops::fused_offset_rms_norm(qg[0], q_norm);
-        auto gate = mx::reshape(qg[1], {B, L, 2048});
-        auto k = metal_ops::fused_offset_rms_norm(mx::reshape(qkv[1], {B, L, 2, 256}), k_norm);
-        auto v = mx::reshape(qkv[2], {B, L, 2, 256});
-
-        q = mx::fast::rope(mx::transpose(q, {0, 2, 1, 3}), 64, false, 1e7f, 1.0f, 0);
-        k = mx::fast::rope(mx::transpose(k, {0, 2, 1, 3}), 64, false, 1e7f, 1.0f, 0);
-        v = mx::transpose(v, {0, 2, 1, 3});
-
+    mx::array forward(const mx::array& x_2d) const {
+        int L = x_2d.shape(0);
+        auto qkv = qkv_proj.forward(x_2d); // [L, 5120] BF16
+        auto [q, k, v] = metal_ops::fused_full_attn_qkv_prep_rope(qkv, q_norm, k_norm);
         auto attn = mx::fast::scaled_dot_product_attention(q, k, v, 0.0625f, -1, L > 1 ? "causal" : "");
-        attn = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {B, L, 2048});
-        return o_proj.forward(gated_out_fused(attn, gate));
+        return o_proj.forward(metal_ops::fused_full_attn_transpose_gate(attn, qkv));
     }
 };
 
@@ -92,33 +67,40 @@ struct TextTowerLayer {
     mx::array post_attention_layernorm{0.0f};
     std::optional<TextTowerGdnLayer> linear_attn;
     std::optional<TextTowerFullAttnLayer> self_attn;
-    LinearWeight gate_up_proj; // [3584 * 2 = 7168, 1024]
-    LinearWeight down_proj;    // [1024, 3584]
+    LinearWeight gate_up_proj; // [3584 * 2 = 7168, 1024] BF16
+    LinearWeight down_proj;    // [1024, 3584] BF16
 
-    mx::array forward(const mx::array& x) const {
-        auto h_in = metal_ops::fused_offset_rms_norm(x, input_layernorm);
-        auto r = is_linear ? linear_attn->forward(h_in) : self_attn->forward(h_in);
-        auto h = mx::add(x, r);
-        auto h_post = metal_ops::fused_offset_rms_norm(h, post_attention_layernorm);
-        auto gu = mx::split(gate_up_proj.forward(h_post), 2, -1);
-        return mx::add(h, down_proj.forward(swiglu_fused(gu[0], gu[1])));
+    std::pair<mx::array, mx::array> forward_fused(
+        const mx::array& x_2d,
+        const mx::array& norm_in,
+        const mx::array& next_norm_w,
+        const mx::array& zero_state) const {
+        auto r = is_linear ? linear_attn->forward(norm_in, zero_state) : self_attn->forward(norm_in);
+        auto [h, h_post] = metal_ops::fused_add_offset_rmsnorm(x_2d, r, post_attention_layernorm);
+        auto act = metal_ops::fused_split_swiglu(gate_up_proj.forward(h_post));
+        auto mlp_out = down_proj.forward(act);
+        return metal_ops::fused_add_offset_rmsnorm(h, mlp_out, next_norm_w);
     }
 };
 
 struct CausalTextTower {
     QuantizedEmbedding embed_tokens;
-    std::vector<TextTowerLayer> layers; // 24 layers
+    std::vector<TextTowerLayer> layers; // 24 layers (100% lossless BF16!)
     mx::array final_norm{0.0f};
 
-    mx::array encode(const std::vector<int32_t>& token_ids) const {
+    mx::array encode(const std::vector<int32_t>& token_ids, const mx::array& zero_state) const {
         int L = static_cast<int>(token_ids.size());
-        mx::array ids(token_ids.data(), {1, L}, mx::int32);
-        mx::array h = embed_tokens.lookup(ids);
-        for (const auto& lyr : layers) {
-            h = lyr.forward(h);
+        mx::array ids(token_ids.data(), {L}, mx::int32);
+        mx::array h = embed_tokens.lookup(ids); // [L, 1024] BF16
+        mx::array norm_in = metal_ops::fused_offset_rms_norm(h, layers[0].input_layernorm);
+        const size_t n = layers.size();
+        for (size_t i = 0; i < n; ++i) {
+            const mx::array& next_w = (i + 1 < n) ? layers[i + 1].input_layernorm : final_norm;
+            auto [next_h, next_norm] = layers[i].forward_fused(h, norm_in, next_w, zero_state);
+            h = std::move(next_h);
+            norm_in = std::move(next_norm);
         }
-        h = metal_ops::fused_offset_rms_norm(h, final_norm);
-        return mx::squeeze(h, 0); // [L, 1024] BF16
+        return norm_in; // [L, 1024] BF16 (already final_norm'd!)
     }
 };
 
@@ -133,98 +115,85 @@ struct DitRefinerConstants {
 };
 
 struct DitBidirGdnLayer {
-    LinearWeight in_proj_qkvz; // [6144 + 2048 = 8192, 2048]
-    LinearWeight in_proj_ba;   // [16 + 16 = 32, 2048]
-    LinearWeight out_proj;     // [2048, 2048]
-    mx::array conv1d_weight_fwd{0.0f}; // [6144, 4, 1]
-    mx::array conv1d_weight_rev{0.0f}; // time-flipped [6144, 4, 1] for zero-copy odd-layer reverse!
-    mx::array A_log{0.0f};             // [16]
-    mx::array dt_bias{0.0f};           // [16]
-    mx::array norm_weight{0.0f};       // [128]
+    LinearWeight in_proj_qkvzba;      // fused [qkv(6144); z(2048); b(16); a(16)] -> [8224, 2048] BF16
+    LinearWeight out_proj;            // [2048, 2048] BF16
+    mx::array conv1d_weight_2d{0.0f}; // [6144, 4] BF16 (forward tap order)
+    mx::array A_log{0.0f};            // [16] BF16
+    mx::array dt_bias{0.0f};          // [16] BF16
+    mx::array norm_weight{0.0f};      // [128] BF16
 
     std::pair<mx::array, mx::array> forward(
-        const mx::array& x,
+        const mx::array& x_2d,
         bool reverse_dir,
-        int valid_end) const {
-        int B = x.shape(0);
-        int S = x.shape(1);
-        auto qkvz = mx::split(in_proj_qkvz.forward(x), mx::Shape{6144}, -1);
-        mx::array qkv = qkvz[0];
-        auto z = mx::reshape(qkvz[1], {B, S, 16, 128});
-        auto ba = mx::split(in_proj_ba.forward(x), 2, -1);
-        const auto& b = ba[0];
-        const auto& a = ba[1];
+        int valid_end,
+        bool need_refiner,
+        const mx::array& zero_state) const {
+        auto qkvzba = in_proj_qkvzba.forward(x_2d); // [L, 8224] BF16
+        auto prep = metal_ops::fused_dit_conv4_gdn_prep(
+            qkvzba, conv1d_weight_2d, A_log, dt_bias, reverse_dir, valid_end, need_refiner);
+        auto gdu = mx::fast::gated_delta_update(prep[0], prep[1], prep[2], prep[3], prep[4], zero_state);
+        auto gated = metal_ops::fused_gated_rmsnorm_silu_strided(
+            gdu[0], norm_weight, qkvzba, reverse_dir, valid_end); // [L, 2048] BF16
+        mx::array out = out_proj.forward(gated); // [L, 2048] BF16
+        mx::array q_ref = need_refiner ? prep[5] : mx::array(0.0f);
+        return {out, q_ref};
+    }
 
-        mx::array conv_out{0.0f};
-        if (!reverse_dir) {
-            auto padded = mx::pad(qkv, {{0, 0}, {3, 0}, {0, 0}});
-            conv_out = silu(mx::conv1d(padded, conv1d_weight_fwd, 1, 0, 1, 6144));
-        } else {
-            // Zero-copy anti-causal conv1d matching `causal_conv1d(x[:, reverse])[:, reverse]` bit-for-bit!
-            if (valid_end < S) {
-                auto valid_part = mx::slice(qkv, {0, 0, 0}, {B, valid_end, 6144});
-                auto tail_part = mx::slice(qkv, {0, valid_end, 0}, {B, S, 6144});
-                auto rev_padded = mx::pad(valid_part, {{0, 0}, {0, 3}, {0, 0}});
-                auto rev_conv = silu(mx::conv1d(rev_padded, conv1d_weight_rev, 1, 0, 1, 6144));
-                // Tail padded positions in dit.py `reverse` sit at indices [valid_end..S) with left-context from valid
-                auto tail_ctx = mx::concatenate(
-                    {mx::slice(qkv, {0, std::max(0, valid_end - 3), 0}, {B, valid_end, 6144}), tail_part}, 1);
-                if (tail_ctx.shape(1) < (S - valid_end) + 3) {
-                    tail_ctx = mx::pad(tail_ctx, {{0, 0}, {(S - valid_end) + 3 - tail_ctx.shape(1), 0}, {0, 0}});
-                }
-                auto tail_conv = silu(mx::conv1d(tail_ctx, conv1d_weight_fwd, 1, 0, 1, 6144));
-                conv_out = mx::concatenate({rev_conv, tail_conv}, 1);
-            } else {
-                auto padded = mx::pad(qkv, {{0, 0}, {0, 3}, {0, 0}});
-                conv_out = silu(mx::conv1d(padded, conv1d_weight_rev, 1, 0, 1, 6144));
-            }
-        }
-
-        auto parts = mx::split(conv_out, mx::Shape{2048, 4096}, -1);
-        auto q_raw = mx::reshape(parts[0], {B, S, 16, 128}); // Refiner query (pre-L2-norm, forward order!)
-        auto k_raw = mx::reshape(parts[1], {B, S, 16, 128});
-        auto v = mx::reshape(parts[2], {B, S, 16, 128});
-
-        auto [q_norm, k_norm, decay_g, beta] =
-            metal_ops::fused_gdn_prep(q_raw, k_raw, a, b, A_log, dt_bias);
-        auto out_fp32 = metal_ops::bidir_gated_delta_scan(
-            q_norm, k_norm, v, decay_g, beta, reverse_dir, valid_end);
-        auto gated = metal_ops::fused_gated_rmsnorm_silu(out_fp32, norm_weight, z, x.dtype());
-        return {out_proj.forward(mx::reshape(gated, {B, S, 2048})), q_raw};
+    std::pair<mx::array, mx::array> forward_fused_addmm(
+        const mx::array& x_2d,
+        const mx::array& norm_in,
+        bool reverse_dir,
+        int valid_end,
+        bool need_refiner,
+        const mx::array& zero_state) const {
+        auto qkvzba = in_proj_qkvzba.forward(norm_in); // [L, 8224] BF16
+        auto prep = metal_ops::fused_dit_conv4_gdn_prep(
+            qkvzba, conv1d_weight_2d, A_log, dt_bias, reverse_dir, valid_end, need_refiner);
+        auto gdu = mx::fast::gated_delta_update(prep[0], prep[1], prep[2], prep[3], prep[4], zero_state);
+        auto gated = metal_ops::fused_gated_rmsnorm_silu_strided(
+            gdu[0], norm_weight, qkvzba, reverse_dir, valid_end); // [L, 2048] BF16
+        mx::array h0 = metal_ops::m4_bf16_addmm_notg(gated, out_proj.weight, x_2d);
+        mx::array q_ref = need_refiner ? prep[5] : mx::array(0.0f);
+        return {h0, q_ref};
     }
 };
 
 struct DitFullAttnLayer {
-    LinearWeight qkv_proj; // [4096 + 512 + 512 = 5120, 2048]
-    LinearWeight o_proj;   // [2048, 2048]
+    LinearWeight qkv_proj; // [4096 + 512 + 512 = 5120, 2048] BF16
+    LinearWeight o_proj;   // [2048, 2048] BF16
     mx::array q_norm{0.0f};
     mx::array k_norm{0.0f};
 
     std::pair<mx::array, mx::array> forward(
-        const mx::array& x,
+        const mx::array& x_2d,
         const std::optional<mx::array>& attn_mask,
         bool need_query) const {
-        int B = x.shape(0);
-        int L = x.shape(1);
-        auto qkv = mx::split(qkv_proj.forward(x), mx::Shape{4096, 4608}, -1);
-        auto qg = mx::split(mx::reshape(qkv[0], {B, L, 8, 512}), 2, -1);
-        auto q = metal_ops::fused_offset_rms_norm(qg[0], q_norm);
-        auto gate = mx::reshape(qg[1], {B, L, 2048});
-        auto k = metal_ops::fused_offset_rms_norm(mx::reshape(qkv[1], {B, L, 2, 256}), k_norm);
-        auto v = mx::reshape(qkv[2], {B, L, 2, 256});
+        auto qkv = qkv_proj.forward(x_2d); // [L, 5120] BF16
+        auto [q, k, v] = metal_ops::fused_full_attn_qkv_prep_rope(qkv, q_norm, k_norm);
 
-        q = mx::fast::rope(mx::transpose(q, {0, 2, 1, 3}), 64, false, 1e7f, 1.0f, 0);
-        k = mx::fast::rope(mx::transpose(k, {0, 2, 1, 3}), 64, false, 1e7f, 1.0f, 0);
-        v = mx::transpose(v, {0, 2, 1, 3});
-
-        // Non-causal bidirectional attention across valid text + time + audio tokens
         mx::array attn = attn_mask.has_value()
             ? mx::fast::scaled_dot_product_attention(q, k, v, 0.0625f, -1, "", *attn_mask)
             : mx::fast::scaled_dot_product_attention(q, k, v, 0.0625f, -1, "");
-        attn = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {B, L, 2048});
-        mx::array out = o_proj.forward(gated_out_fused(attn, gate));
-        mx::array rq = need_query ? mx::transpose(q, {0, 2, 1, 3}) : mx::array(0.0f);
+        mx::array out = o_proj.forward(metal_ops::fused_full_attn_transpose_gate(attn, qkv)); // [L, 2048] BF16
+        // `q` is ALREADY [1, 8, L, 256] with RoPE applied — zero transpose needed for Refiner!
+        mx::array rq = need_query ? q : mx::array(0.0f);
         return {out, rq};
+    }
+
+    std::pair<mx::array, mx::array> forward_fused_addmm(
+        const mx::array& x_2d,
+        const mx::array& norm_in,
+        const std::optional<mx::array>& attn_mask,
+        bool need_query) const {
+        auto qkv = qkv_proj.forward(norm_in); // [L, 5120] BF16
+        auto [q, k, v] = metal_ops::fused_full_attn_qkv_prep_rope(qkv, q_norm, k_norm);
+        mx::array attn = attn_mask.has_value()
+            ? mx::fast::scaled_dot_product_attention(q, k, v, 0.0625f, -1, "", *attn_mask)
+            : mx::fast::scaled_dot_product_attention(q, k, v, 0.0625f, -1, "");
+        auto gated = metal_ops::fused_full_attn_transpose_gate(attn, qkv);
+        mx::array h0 = metal_ops::m4_bf16_addmm_notg(gated, o_proj.weight, x_2d);
+        mx::array rq = need_query ? q : mx::array(0.0f);
+        return {h0, rq};
     }
 };
 
@@ -236,57 +205,92 @@ struct DitBackboneLayer {
     std::optional<DitBidirGdnLayer> linear_attn;
     std::optional<DitFullAttnLayer> self_attn;
     std::optional<DitRefinerConstants> refiner;
-    LinearWeight gate_up_proj; // [12288, 2048]
-    LinearWeight down_proj;    // [2048, 6144]
+    LinearWeight gate_up_proj; // [12288, 2048] BF16
+    LinearWeight down_proj;    // [2048, 6144] BF16
 
-    mx::array forward(
-        const mx::array& x,
+    // Pipelined layer step: consumes pre-normalized `norm_in` and fuses trailing ResidualAdd with
+    // `next_norm_w` (returning `{next_seq, next_norm_in}`).
+    // When `tail_audio_frames > 0` (final layer), slices strictly to `[L - tail_audio_frames .. L)`
+    // BEFORE the row-independent MLP (bit-exact skip of text+time prefix FLOPs on layer 23!).
+    std::pair<mx::array, mx::array> forward_fused(
+        const mx::array& x_2d,
+        const mx::array& norm_in,
+        const mx::array& next_norm_w,
         const std::optional<mx::array>& attn_mask,
         int audio_start,
         int valid_end,
-        const std::optional<mx::array>& audio_valid_mask) const {
-        int L_total = x.shape(1);
-        int model_frames = L_total - audio_start;
-        auto norm_in = metal_ops::fused_offset_rms_norm(x, input_layernorm);
+        const mx::array& zero_state,
+        bool use_metal4,
+        int tail_audio_frames = 0) const {
+        bool has_ref = refiner.has_value();
+        mx::array h{0.0f};
+        mx::array h_post{0.0f};
 
+        if (use_metal4 && !down_proj.quantized) {
+            mx::array h0{0.0f};
+            mx::array query{0.0f};
+            if (!is_linear) {
+                auto res = self_attn->forward_fused_addmm(x_2d, norm_in, attn_mask, has_ref);
+                h0 = std::move(res.first);
+                query = std::move(res.second);
+            } else {
+                bool is_odd = ((index % 2) == 1);
+                auto res = linear_attn->forward_fused_addmm(x_2d, norm_in, is_odd, valid_end, has_ref, zero_state);
+                h0 = std::move(res.first);
+                query = std::move(res.second);
+            }
+            if (has_ref) {
+                auto p = metal_ops::fused_dit_refiner_h0_rmsnorm(
+                    h0, query, refiner->key, refiner->value,
+                    post_attention_layernorm, refiner->scale, audio_start, valid_end, is_linear);
+                h = std::move(p.first);
+                h_post = std::move(p.second);
+            } else {
+                h = std::move(h0);
+                h_post = metal_ops::fused_offset_rms_norm(h, post_attention_layernorm);
+            }
+
+            if (tail_audio_frames > 0) {
+                int L_total = h.shape(0);
+                h = mx::slice(h, {L_total - tail_audio_frames, 0}, {L_total, 2048});
+                h_post = mx::slice(h_post, {L_total - tail_audio_frames, 0}, {L_total, 2048});
+            }
+            auto act = metal_ops::fused_split_swiglu(gate_up_proj.forward(h_post));
+            mx::array next_seq = metal_ops::m4_bf16_addmm_notg(act, down_proj.weight, h);
+            mx::array next_norm = metal_ops::fused_offset_rms_norm(next_seq, next_norm_w);
+            return {std::move(next_seq), std::move(next_norm)};
+        }
+
+        // Portable M1-M4 path (or custom Metal disabled)
         mx::array update{0.0f};
         mx::array query{0.0f};
         if (!is_linear) {
-            auto res = self_attn->forward(norm_in, attn_mask, refiner.has_value());
-            update = res.first;
-            query = res.second;
+            auto res = self_attn->forward(norm_in, attn_mask, has_ref);
+            update = std::move(res.first);
+            query = std::move(res.second); // [1, 8, L_total, 256]
         } else {
             bool is_odd = ((index % 2) == 1);
-            auto res = linear_attn->forward(norm_in, is_odd, valid_end);
-            update = res.first;
-            query = res.second;
+            auto res = linear_attn->forward(norm_in, is_odd, valid_end, has_ref, zero_state);
+            update = std::move(res.first);
+            query = std::move(res.second); // [1, L_total, 16, 128]
         }
 
-        if (refiner.has_value()) {
-            const auto& rf = *refiner;
-            auto q_aud = mx::transpose(
-                mx::slice(query, {0, audio_start, 0, 0}, {1, L_total, rf.heads, rf.head_dim}),
-                {0, 2, 1, 3}); // [1, heads, model_frames, head_dim]
-            float scale = 1.0f / std::sqrt(static_cast<float>(rf.head_dim));
-            auto delta = mx::fast::scaled_dot_product_attention(q_aud, rf.key, rf.value, scale, -1, "");
-            delta = mx::reshape(mx::transpose(delta, {0, 2, 1, 3}), {1, model_frames, 2048});
-            auto scaled_delta = mx::astype(
-                mx::multiply(mx::astype(delta, mx::float32), mx::array(rf.scale, mx::float32)),
-                x.dtype());
-            if (audio_valid_mask.has_value()) {
-                scaled_delta = mx::where(*audio_valid_mask, scaled_delta, mx::array(0.0f, x.dtype()));
-            }
-            auto prefix_upd = mx::slice(update, {0, 0, 0}, {1, audio_start, 2048});
-            auto audio_upd = mx::add(
-                mx::slice(update, {0, audio_start, 0}, {1, L_total, 2048}),
-                scaled_delta);
-            update = mx::concatenate({prefix_upd, audio_upd}, 1);
-        }
+        auto p = has_ref
+            ? metal_ops::fused_dit_refiner_add_rmsnorm(
+                  x_2d, update, query, refiner->key, refiner->value,
+                  post_attention_layernorm, refiner->scale, audio_start, valid_end, is_linear)
+            : metal_ops::fused_add_offset_rmsnorm(x_2d, update, post_attention_layernorm);
+        h = std::move(p.first);
+        h_post = std::move(p.second);
 
-        auto h = mx::add(x, update);
-        auto h_post = metal_ops::fused_offset_rms_norm(h, post_attention_layernorm);
-        auto gu = mx::split(gate_up_proj.forward(h_post), 2, -1);
-        return mx::add(h, down_proj.forward(swiglu_fused(gu[0], gu[1])));
+        if (tail_audio_frames > 0) {
+            int L_total = h.shape(0);
+            h = mx::slice(h, {L_total - tail_audio_frames, 0}, {L_total, 2048});
+            h_post = mx::slice(h_post, {L_total - tail_audio_frames, 0}, {L_total, 2048});
+        }
+        auto act = metal_ops::fused_split_swiglu(gate_up_proj.forward(h_post));
+        auto mlp_out = down_proj.forward(act);
+        return metal_ops::fused_add_offset_rmsnorm(h, mlp_out, next_norm_w);
     }
 };
 
@@ -299,12 +303,34 @@ struct DitPreparedCondition {
 
 class AceDitEngine {
 public:
-    AceDitEngine(const fs::path& dit_dir, int text_tower_bits) {
-        auto [wmap, _meta] = mx::load_safetensors((dit_dir / "weights.safetensors").string());
-        int qbits = (text_tower_bits == 8) ? 8 : 4;
+    AceDitEngine(
+        const fs::path& dit_dir,
+        bool text_encoders_on_demand = false,
+        bool has_metal4_tensor_ops = false)
+        : weights_path_(dit_dir / "weights.safetensors"),
+          on_demand_text_(text_encoders_on_demand),
+          use_metal4_(has_metal4_tensor_ops) {
+        auto [wmap, _meta] = mx::load_safetensors(weights_path_.string());
 
-        load_text_tower(wmap, "prompt_encoder", qbits, prompt_encoder_);
-        load_text_tower(wmap, "lyrics_encoder", qbits, lyrics_encoder_);
+        zero_gdn_state_ = mx::zeros({1, 16, 128, 128}, mx::float32);
+
+        if (!on_demand_text_) {
+            // Lossless BF16 resident text encoders (faster than 4-bit AND eliminates 11.7 dB SNR loss!)
+            prompt_encoder_.emplace();
+            lyrics_encoder_.emplace();
+            load_text_tower(wmap, "prompt_encoder", *prompt_encoder_);
+            load_text_tower(wmap, "lyrics_encoder", *lyrics_encoder_);
+        } else {
+            // Drop lazy handles so low-RAM Macs load BF16 text encoders on-demand & release immediately
+            for (auto it = wmap.begin(); it != wmap.end(); ) {
+                if (it->first.rfind("prompt_encoder.", 0) == 0 ||
+                    it->first.rfind("lyrics_encoder.", 0) == 0) {
+                    it = wmap.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
 
         prompt_null_emb_ = must_get(wmap, "prompt_null_emb"); // [1, 1024] BF16
         lyrics_null_emb_ = must_get(wmap, "lyrics_null_emb"); // [1, 1024] BF16
@@ -342,10 +368,10 @@ public:
         }
         sin_freqs_ = mx::array(freqs.data(), {128}, mx::float32);
 
-        // Load 24 unquantized BF16 2B DiT backbone layers (with load-time QKVZ / BA / GateUp fusion!)
+        // Load 24 unquantized BF16 2B DiT backbone layers (fused qkvzba & gate_up!)
         backbone_layers_.resize(24);
         std::vector<mx::array> to_eval = {
-            prompt_null_emb_, lyrics_null_emb_, silence_latents_, vocal_null_token_,
+            zero_gdn_state_, prompt_null_emb_, lyrics_null_emb_, silence_latents_, vocal_null_token_,
             music_token_embed_, music_token_proj_t_, mask_embed_, time_embed_,
             proj_in_.weight, *proj_in_.bias, final_norm_, proj_out_weight_, proj_out_bias_, sin_freqs_
         };
@@ -357,7 +383,6 @@ public:
         t_mlp_2_.collect_eval(to_eval);
         flow_head_.collect_eval(to_eval);
 
-        mx::array rev_k_idx = mx::array({3, 2, 1, 0}, {4}, mx::int32);
         for (int i = 0; i < 24; ++i) {
             std::string p = "model.transformer.layers." + std::to_string(i);
             auto& lyr = backbone_layers_[i];
@@ -378,18 +403,18 @@ public:
                 DitBidirGdnLayer gdn;
                 auto qkv = load_linear(wmap, p + ".linear_attn.in_proj_qkv", 0);
                 auto z = load_linear(wmap, p + ".linear_attn.in_proj_z", 0);
-                gdn.in_proj_qkvz = fuse_linears({qkv, z});
                 auto b = load_linear(wmap, p + ".linear_attn.in_proj_b", 0);
                 auto a = load_linear(wmap, p + ".linear_attn.in_proj_a", 0);
-                gdn.in_proj_ba = fuse_linears({b, a});
+                gdn.in_proj_qkvzba = fuse_linears({qkv, z, b, a});
                 gdn.out_proj = load_linear(wmap, p + ".linear_attn.out_proj", 0);
 
-                mx::array cw = must_get(wmap, p + ".linear_attn.conv1d.weight"); // [6144, 1, 4]
+                mx::array cw = must_get(wmap, p + ".linear_attn.conv1d.weight"); // [6144, 1, 4] or [6144, 4, 1]
                 if (cw.shape(1) == 1 && cw.shape(2) == 4) {
-                    cw = mx::contiguous(mx::swapaxes(cw, 1, 2)); // [6144, 4, 1]
+                    cw = mx::squeeze(cw, 1); // [6144, 4]
+                } else {
+                    cw = mx::squeeze(cw, -1); // [6144, 4]
                 }
-                gdn.conv1d_weight_fwd = cw;
-                gdn.conv1d_weight_rev = mx::contiguous(mx::take(cw, rev_k_idx, 1));
+                gdn.conv1d_weight_2d = mx::contiguous(mx::transpose(cw)); // [4, 6144] tap-major coalesced!
                 gdn.A_log = must_get(wmap, p + ".linear_attn.A_log");
                 gdn.dt_bias = must_get(wmap, p + ".linear_attn.dt_bias");
                 gdn.norm_weight = must_get(wmap, p + ".linear_attn.norm.weight");
@@ -400,11 +425,9 @@ public:
                 erase_linear_keys(wmap, p + ".linear_attn.in_proj_a");
                 erase_linear_keys(wmap, p + ".linear_attn.out_proj");
 
-                gdn.in_proj_qkvz.collect_eval(to_eval);
-                gdn.in_proj_ba.collect_eval(to_eval);
+                gdn.in_proj_qkvzba.collect_eval(to_eval);
                 gdn.out_proj.collect_eval(to_eval);
-                to_eval.push_back(gdn.conv1d_weight_fwd);
-                to_eval.push_back(gdn.conv1d_weight_rev);
+                to_eval.push_back(gdn.conv1d_weight_2d);
                 to_eval.push_back(gdn.A_log);
                 to_eval.push_back(gdn.dt_bias);
                 to_eval.push_back(gdn.norm_weight);
@@ -475,8 +498,8 @@ public:
         std::vector<int32_t> p_ids(prompt_ids_ptr, prompt_ids_ptr + std::min<size_t>(num_prompt_ids, 512));
         std::vector<int32_t> l_ids(lyric_ids_ptr, lyric_ids_ptr + std::min<size_t>(num_lyric_ids, 2048));
 
-        mx::array p_enc = lookup_or_encode_text(prompt_encoder_, prompt_lru_, p_ids); // [Lp, 1024]
-        mx::array l_enc = lookup_or_encode_text(lyrics_encoder_, lyrics_lru_, l_ids); // [Ll, 1024]
+        mx::array p_enc = lookup_or_encode_text("prompt_encoder", prompt_encoder_, prompt_lru_, p_ids);
+        mx::array l_enc = lookup_or_encode_text("lyrics_encoder", lyrics_encoder_, lyrics_lru_, l_ids);
 
         int Lp = p_enc.shape(0);
         int Ll = l_enc.shape(0);
@@ -511,9 +534,11 @@ public:
         int overlap_frames,
         int redo_frames,
         uint64_t seed,
+        int32_t sampler,
         int steps,
         float cfg_scale,
         bool dynamic_unpadded,
+        bool full_context,
         AceCancelCallback cancel_cb,
         void* cancel_user_data) {
         auto it = cond_store_.find(condition_id);
@@ -521,19 +546,36 @@ public:
             throw std::runtime_error("Unknown or evicted DiT condition_id");
         }
         const auto& cond = it->second;
-        if (frames <= 0 || frames > DIT_WINDOW_FRAMES) {
-            throw std::runtime_error("DiT window frames must be in [1, 768]");
+        if (frames <= 0) {
+            throw std::runtime_error("DiT window frames must be positive");
+        }
+        if (!full_context && frames > DIT_WINDOW_FRAMES) {
+            throw std::runtime_error("Streaming DiT window frames must be in [1, 768]");
         }
 
-        int model_frames = dynamic_unpadded ? frames : DIT_WINDOW_FRAMES;
-        steps = std::max(2, steps);
+        int model_frames = full_context
+            ? (frames + (frames & 1))
+            : (dynamic_unpadded ? frames : DIT_WINDOW_FRAMES);
+        if (steps <= 0) {
+            if (sampler == ACE_DIT_SAMPLER_AB3) steps = 15;
+            else if (sampler == ACE_DIT_SAMPLER_EULER) steps = 50;
+            else steps = 16; // Official Midpoint default (32 NFE)
+        }
+        steps = std::max(1, steps);
 
         // 1. Precompute static features `[model_frames, 6144]` & music token embeddings `[model_frames, 2048]`
         mx::array source = tile_silence(model_frames); // [model_frames, 128] F32
         mx::array src_emb = src_proj_.forward(mx::astype(source, mx::bfloat16)); // [model_frames, 2048]
 
-        mx::array active_row = mx::slice(mask_embed_, {1, 0}, {2, 2048}); // [1, 2048]
-        mx::array mask_emb = mx::broadcast_to(active_row, {model_frames, 2048});
+        mx::array mask_emb{0.0f};
+        if (full_context && model_frames > frames) {
+            std::vector<int32_t> mask_ids(model_frames, 1);
+            for (int pos = frames; pos < model_frames; ++pos) mask_ids[pos] = 0;
+            mask_emb = mx::take(mask_embed_, mx::array(mask_ids.data(), {model_frames}, mx::int32), 0);
+        } else {
+            mx::array active_row = mx::slice(mask_embed_, {1, 0}, {2, 2048}); // [1, 2048]
+            mask_emb = mx::broadcast_to(active_row, {model_frames, 2048});
+        }
 
         std::vector<int32_t> marks(model_frames);
         for (int pos = 0; pos < model_frames; ++pos) {
@@ -550,35 +592,50 @@ public:
         mx::array codes_arr(padded_codes.data(), {model_frames}, mx::int32);
         mx::array music_emb = mx::matmul(mx::take(music_token_embed_, codes_arr, 0), music_token_proj_t_);
 
-        // 2. Attention mask & valid frame mask when `frames < model_frames`
+        // 2. Attention mask & valid frame mask
         int L_text = cond.text.shape(0);
         int audio_start = L_text + 1;
         int L_total = audio_start + model_frames;
-        int valid_end = audio_start + frames;
+        // Official full_context: odd padding row participates in attention, masked only in velocity output!
+        int valid_end = full_context ? L_total : (audio_start + frames);
 
         std::optional<mx::array> attn_mask;
-        std::optional<mx::array> audio_valid_mask;
+        std::optional<mx::array> audio_valid_mask_2d;
         mx::array valid_f32 = mx::ones({model_frames, 1}, mx::float32);
         if (frames < model_frames) {
-            std::vector<float> m_vals(L_total, 0.0f);
-            for (int idx = valid_end; idx < L_total; ++idx) {
-                m_vals[idx] = -std::numeric_limits<float>::infinity();
-            }
-            attn_mask = mx::astype(mx::array(m_vals.data(), {1, 1, 1, L_total}, mx::float32), mx::bfloat16);
-
             std::vector<float> vf(model_frames, 0.0f);
             for (int i = 0; i < frames; ++i) vf[i] = 1.0f;
             valid_f32 = mx::array(vf.data(), {model_frames, 1}, mx::float32);
-            audio_valid_mask = mx::greater(mx::reshape(valid_f32, {1, model_frames, 1}), mx::array(0.5f, mx::float32));
+            if (!full_context) {
+                std::vector<float> m_vals(L_total, 0.0f);
+                for (int idx = valid_end; idx < L_total; ++idx) {
+                    m_vals[idx] = -std::numeric_limits<float>::infinity();
+                }
+                attn_mask = mx::astype(mx::array(m_vals.data(), {1, 1, 1, L_total}, mx::float32), mx::bfloat16);
+                audio_valid_mask_2d = mx::greater(valid_f32, mx::array(0.5f, mx::float32));
+            }
         }
 
-        // 3. Always draw [768, 128] noise with song `seed` and slice [0:model_frames] so micro-window
-        //    [0, 128) and bridge window [0, 512) share bit-identical noise on locked prefix frames!
-        mx::array full_noise = mx::random::normal(
-            {DIT_WINDOW_FRAMES, DIT_LATENT_DIM}, mx::float32, mx::random::key(seed));
-        mx::array noise = (model_frames == DIT_WINDOW_FRAMES)
-            ? full_noise
-            : mx::contiguous(mx::slice(full_noise, {0, 0}, {model_frames, DIT_LATENT_DIM}));
+        // 3. Seeded noise matching official ACE-Music-V1-Flash
+        mx::array noise{0.0f};
+        if (full_context) {
+            mx::array song_noise = mx::random::normal(
+                {frames, DIT_LATENT_DIM}, mx::float32, mx::random::key(seed));
+            if (model_frames > frames) {
+                auto pad_sil = mx::slice(source, {frames, 0}, {model_frames, DIT_LATENT_DIM});
+                noise = mx::contiguous(mx::concatenate({song_noise, pad_sil}, 0));
+            } else {
+                noise = song_noise;
+            }
+        } else {
+            // Streaming: draw [768, 128] noise with song `seed` and slice [0:model_frames] so
+            // Window 0 [0, 256) and Window 1 [0, 768) share bit-identical noise on locked prefix!
+            mx::array full_noise = mx::random::normal(
+                {DIT_WINDOW_FRAMES, DIT_LATENT_DIM}, mx::float32, mx::random::key(seed));
+            noise = (model_frames == DIT_WINDOW_FRAMES)
+                ? full_noise
+                : mx::contiguous(mx::slice(full_noise, {0, 0}, {model_frames, DIT_LATENT_DIM}));
+        }
 
         overlap_frames = std::clamp(overlap_frames, 0, frames);
         redo_frames = std::clamp(redo_frames, 0, overlap_frames);
@@ -617,14 +674,14 @@ public:
             mx::array pred = mx::astype(
                 forward_backbone(
                     x_state, static_feat, music_emb, cond.text, t_val,
-                    attn_mask, audio_start, valid_end, audio_valid_mask),
+                    attn_mask, audio_start, valid_end, audio_valid_mask_2d),
                 mx::float32);
 
             if (cfg_scale > 1.0f) {
                 mx::array uncond = mx::astype(
                     forward_backbone(
                         x_state, static_feat, music_emb, cond.null, t_val,
-                        attn_mask, audio_start, valid_end, audio_valid_mask),
+                        attn_mask, audio_start, valid_end, audio_valid_mask_2d),
                     mx::float32);
                 mx::array diff = mx::subtract(pred, uncond);
                 if (apg_momentum_buf.has_value()) {
@@ -634,7 +691,6 @@ public:
                 if (!is_midpoint) {
                     apg_momentum_buf = diff;
                 }
-                // APG norm threshold (2.5) + orthogonal projection
                 auto diff_norm = mx::sqrt(mx::add(mx::sum(mx::square(diff), 0, true), mx::array(1e-12f, mx::float32)));
                 auto clip_scale = mx::minimum(mx::array(1.0f, mx::float32), mx::divide(mx::array(2.5f, mx::float32), diff_norm));
                 auto clipped = mx::multiply(diff, clip_scale);
@@ -645,89 +701,136 @@ public:
                 pred = mx::add(pred, mx::multiply(mx::array(cfg_scale - 1.0f, mx::float32), ortho));
             }
 
-            return mx::multiply(pred, valid_f32);
+            return (frames < model_frames) ? mx::multiply(pred, valid_f32) : pred;
         };
 
-        // 5. Variable-Step AB3 Integrator (RK2 midpoint startup + exact 2-pt Gauss-Legendre AB2/AB3 weights)
+        // 5. ODE Integration with 1-in-flight double-buffered GPU pipelining (saturates GPU without OOM/allocator churn!)
         mx::array x = noise;
-        std::vector<std::pair<float, mx::array>> history;
-        history.reserve(3);
-
-        for (int step = 0; step < steps; ++step) {
-            if (cancel_cb && cancel_cb(cancel_user_data) != 0) {
-                throw std::runtime_error("Generation cancelled during DiT Flow-Matching");
+        std::optional<mx::array> prev_in_flight;
+        auto pipeline_step = [&](const mx::array& cur) {
+            mx::async_eval(std::vector<mx::array>{cur});
+            if (prev_in_flight.has_value()) {
+                mx::eval(*prev_in_flight);
             }
-            float t_cur = grid[step];
-            float t_next = grid[step + 1];
-            float h = t_cur - t_next;
+            prev_in_flight = cur;
+        };
 
-            if (step == 0) {
+        if (sampler == ACE_DIT_SAMPLER_MIDPOINT) {
+            // Official ACE-Music-V1-Flash default: Explicit 2nd-order Midpoint (`2 * steps` NFE)
+            for (int step = 0; step < steps; ++step) {
+                if (cancel_cb && cancel_cb(cancel_user_data) != 0) {
+                    throw std::runtime_error("Generation cancelled during DiT Flow-Matching");
+                }
+                float t_cur = grid[step];
+                float t_next = grid[step + 1];
+                float h = t_cur - t_next;
+
                 mx::array v0 = eval_velocity(x, t_cur, /*is_midpoint=*/false);
-                history.push_back({t_cur, v0});
                 mx::array x_mid = mx::subtract(x, mx::multiply(mx::array(0.5f * h, mx::float32), v0));
+                pipeline_step(x_mid);
+
                 mx::array v_mid = eval_velocity(x_mid, t_cur - 0.5f * h, /*is_midpoint=*/true);
                 x = mx::subtract(x, mx::multiply(mx::array(h, mx::float32), v_mid));
-                mx::eval(std::vector<mx::array>{x, history[0].second});
-            } else {
-                mx::array vi = eval_velocity(x, t_cur, /*is_midpoint=*/false);
-                history.insert(history.begin(), {t_cur, vi});
-                if (history.size() > 3) history.pop_back();
-
-                // 2-point Gauss-Legendre Lagrange integral weights over [t_next, t_cur]
-                const int m = static_cast<int>(history.size()); // 2 (AB2) or 3 (AB3)
-                const float mid = 0.5f * (t_cur + t_next);
-                const float half_span = 0.5f * (t_cur - t_next) / std::sqrt(3.0f);
-                const float q_pts[2] = {mid - half_span, mid + half_span};
-
-                mx::array weighted_v = mx::zeros_like(x);
-                for (int k = 0; k < m; ++k) {
-                    float wk = 0.0f;
-                    for (float q : q_pts) {
-                        float lk = 1.0f;
-                        for (int j = 0; j < m; ++j) {
-                            if (j != k) {
-                                lk *= (q - history[j].first) / (history[k].first - history[j].first);
-                            }
-                        }
-                        wk += 0.5f * lk;
-                    }
-                    weighted_v = mx::add(
-                        weighted_v,
-                        mx::multiply(mx::array(wk, mx::float32), history[k].second));
+                pipeline_step(x);
+            }
+        } else if (sampler == ACE_DIT_SAMPLER_EULER) {
+            for (int step = 0; step < steps; ++step) {
+                if (cancel_cb && cancel_cb(cancel_user_data) != 0) {
+                    throw std::runtime_error("Generation cancelled during DiT Flow-Matching");
                 }
-                x = mx::subtract(x, mx::multiply(mx::array(h, mx::float32), weighted_v));
-                std::vector<mx::array> step_eval = {x};
-                for (const auto& hv : history) step_eval.push_back(hv.second);
-                mx::eval(step_eval);
+                float t_cur = grid[step];
+                float t_next = grid[step + 1];
+                float h = t_cur - t_next;
+                mx::array vi = eval_velocity(x, t_cur, /*is_midpoint=*/false);
+                x = mx::subtract(x, mx::multiply(mx::array(h, mx::float32), vi));
+                pipeline_step(x);
+            }
+        } else {
+            // Variable-step AB3 (Midpoint startup + exact 2-pt Gauss-Legendre AB2/AB3 weights)
+            std::vector<std::pair<float, mx::array>> history;
+            history.reserve(3);
+            for (int step = 0; step < steps; ++step) {
+                if (cancel_cb && cancel_cb(cancel_user_data) != 0) {
+                    throw std::runtime_error("Generation cancelled during DiT Flow-Matching");
+                }
+                float t_cur = grid[step];
+                float t_next = grid[step + 1];
+                float h = t_cur - t_next;
+
+                if (step == 0) {
+                    mx::array v0 = eval_velocity(x, t_cur, /*is_midpoint=*/false);
+                    history.push_back({t_cur, v0});
+                    mx::array x_mid = mx::subtract(x, mx::multiply(mx::array(0.5f * h, mx::float32), v0));
+                    mx::async_eval(std::vector<mx::array>{x_mid, history[0].second});
+                    prev_in_flight = x_mid;
+                    mx::array v_mid = eval_velocity(x_mid, t_cur - 0.5f * h, /*is_midpoint=*/true);
+                    x = mx::subtract(x, mx::multiply(mx::array(h, mx::float32), v_mid));
+                    pipeline_step(x);
+                } else {
+                    mx::array vi = eval_velocity(x, t_cur, /*is_midpoint=*/false);
+                    history.insert(history.begin(), {t_cur, vi});
+                    if (history.size() > 3) history.pop_back();
+
+                    const int m = static_cast<int>(history.size());
+                    const float mid = 0.5f * (t_cur + t_next);
+                    const float half_span = 0.5f * (t_cur - t_next) / std::sqrt(3.0f);
+                    const float q_pts[2] = {mid - half_span, mid + half_span};
+
+                    mx::array weighted_v = mx::zeros_like(x);
+                    for (int k = 0; k < m; ++k) {
+                        float wk = 0.0f;
+                        for (float q : q_pts) {
+                            float lk = 1.0f;
+                            for (int j = 0; j < m; ++j) {
+                                if (j != k) {
+                                    lk *= (q - history[j].first) / (history[k].first - history[j].first);
+                                }
+                            }
+                            wk += 0.5f * lk;
+                        }
+                        weighted_v = mx::add(
+                            weighted_v,
+                            mx::multiply(mx::array(wk, mx::float32), history[k].second));
+                    }
+                    x = mx::subtract(x, mx::multiply(mx::array(h, mx::float32), weighted_v));
+                    std::vector<mx::array> step_eval = {x};
+                    for (const auto& hv : history) step_eval.push_back(hv.second);
+                    mx::async_eval(step_eval);
+                    if (prev_in_flight.has_value()) mx::eval(*prev_in_flight);
+                    prev_in_flight = x;
+                }
             }
         }
 
-        // 6. Slice to valid `frames` and apply post-ODE latent seam blend (`redo_frames`)
+        // 6. Slice to valid `frames` and restore locked overlap + redo seam blend (fixing redo==0 bug!)
         mx::array out = (frames == model_frames)
             ? x
             : mx::slice(x, {0, 0}, {frames, DIT_LATENT_DIM});
 
-        if (redo_frames > 0 && ref_arr.has_value()) {
-            std::vector<float> b_vals(redo_frames);
-            for (int i = 0; i < redo_frames; ++i) {
-                b_vals[i] = (redo_frames == 1)
-                    ? 0.5f
-                    : (static_cast<float>(i) / static_cast<float>(redo_frames - 1));
-            }
-            mx::array blend(b_vals.data(), {redo_frames, 1}, mx::float32);
-            mx::array ref_seam = mx::slice(*ref_arr, {locked, 0}, {overlap_frames, DIT_LATENT_DIM});
-            mx::array gen_seam = mx::slice(out, {locked, 0}, {overlap_frames, DIT_LATENT_DIM});
-            mx::array mixed_seam = mx::add(
-                mx::multiply(mx::subtract(mx::array(1.0f, mx::float32), blend), ref_seam),
-                mx::multiply(blend, gen_seam));
-
+        if (overlap_frames > 0 && ref_arr.has_value()) {
             std::vector<mx::array> pieces;
-            if (locked > 0) pieces.push_back(*ref_locked);
-            pieces.push_back(mixed_seam);
+            if (locked > 0 && ref_locked.has_value()) {
+                pieces.push_back(*ref_locked);
+            }
+            if (redo_frames > 0) {
+                std::vector<float> b_vals(redo_frames);
+                for (int i = 0; i < redo_frames; ++i) {
+                    b_vals[i] = (redo_frames == 1)
+                        ? 0.5f
+                        : (static_cast<float>(i) / static_cast<float>(redo_frames - 1));
+                }
+                mx::array blend(b_vals.data(), {redo_frames, 1}, mx::float32);
+                mx::array ref_seam = mx::slice(*ref_arr, {locked, 0}, {overlap_frames, DIT_LATENT_DIM});
+                mx::array gen_seam = mx::slice(out, {locked, 0}, {overlap_frames, DIT_LATENT_DIM});
+                mx::array mixed_seam = mx::add(
+                    mx::multiply(mx::subtract(mx::array(1.0f, mx::float32), blend), ref_seam),
+                    mx::multiply(blend, gen_seam));
+                pieces.push_back(mixed_seam);
+            }
             if (overlap_frames < frames) {
                 pieces.push_back(mx::slice(out, {overlap_frames, 0}, {frames, DIT_LATENT_DIM}));
             }
-            out = mx::concatenate(pieces, 0);
+            out = (pieces.size() == 1) ? pieces[0] : mx::concatenate(pieces, 0);
         }
 
         out = mx::contiguous(out);
@@ -736,8 +839,12 @@ public:
     }
 
 private:
-    CausalTextTower prompt_encoder_;
-    CausalTextTower lyrics_encoder_;
+    fs::path weights_path_;
+    bool on_demand_text_ = false;
+    bool use_metal4_ = false;
+    mx::array zero_gdn_state_{0.0f};
+    std::optional<CausalTextTower> prompt_encoder_;
+    std::optional<CausalTextTower> lyrics_encoder_;
     mx::array prompt_null_emb_{0.0f};
     mx::array lyrics_null_emb_{0.0f};
     mx::array silence_latents_{0.0f};
@@ -763,10 +870,9 @@ private:
 
     std::vector<DitBackboneLayer> backbone_layers_;
 
-    // 8-entry condition LRU caches
     using TokenVec = std::vector<int32_t>;
-    std::list< std::pair<TokenVec, mx::array> > prompt_lru_;
-    std::list< std::pair<TokenVec, mx::array> > lyrics_lru_;
+    std::list<std::pair<TokenVec, mx::array>> prompt_lru_;
+    std::list<std::pair<TokenVec, mx::array>> lyrics_lru_;
     std::unordered_map<int32_t, DitPreparedCondition> cond_store_;
     std::list<int32_t> cond_order_;
     int32_t next_cond_id_ = 1;
@@ -774,9 +880,9 @@ private:
     static void load_text_tower(
         std::unordered_map<std::string, mx::array>& wmap,
         const std::string& enc_name,
-        int qbits,
         CausalTextTower& out) {
-        out.embed_tokens = load_embedding(wmap, enc_name + ".embed_tokens", qbits);
+        // Pure BF16 — 0 quantization loss and faster than 4-bit on Apple Silicon!
+        out.embed_tokens = load_embedding(wmap, enc_name + ".embed_tokens", 0);
         out.final_norm = must_get(wmap, enc_name + ".norm.weight");
         erase_linear_keys(wmap, enc_name + ".embed_tokens");
 
@@ -792,29 +898,30 @@ private:
             lyr.input_layernorm = must_get(wmap, p + ".input_layernorm.weight");
             lyr.post_attention_layernorm = must_get(wmap, p + ".post_attention_layernorm.weight");
 
-            auto gate = load_linear(wmap, p + ".mlp.gate_proj", qbits);
-            auto up = load_linear(wmap, p + ".mlp.up_proj", qbits);
+            auto gate = load_linear(wmap, p + ".mlp.gate_proj", 0);
+            auto up = load_linear(wmap, p + ".mlp.up_proj", 0);
             lyr.gate_up_proj = fuse_linears({gate, up});
-            lyr.down_proj = load_linear(wmap, p + ".mlp.down_proj", qbits);
+            lyr.down_proj = load_linear(wmap, p + ".mlp.down_proj", 0);
             erase_linear_keys(wmap, p + ".mlp.gate_proj");
             erase_linear_keys(wmap, p + ".mlp.up_proj");
             erase_linear_keys(wmap, p + ".mlp.down_proj");
 
             if (lyr.is_linear) {
                 TextTowerGdnLayer gdn;
-                auto qkv = load_linear(wmap, p + ".linear_attn.in_proj_qkv", qbits);
-                auto z = load_linear(wmap, p + ".linear_attn.in_proj_z", qbits);
-                gdn.in_proj_qkvz = fuse_linears({qkv, z});
-                auto b = load_linear(wmap, p + ".linear_attn.in_proj_b", qbits);
-                auto a = load_linear(wmap, p + ".linear_attn.in_proj_a", qbits);
-                gdn.in_proj_ba = fuse_linears({b, a});
-                gdn.out_proj = load_linear(wmap, p + ".linear_attn.out_proj", qbits);
+                auto qkv = load_linear(wmap, p + ".linear_attn.in_proj_qkv", 0);
+                auto z = load_linear(wmap, p + ".linear_attn.in_proj_z", 0);
+                auto b = load_linear(wmap, p + ".linear_attn.in_proj_b", 0);
+                auto a = load_linear(wmap, p + ".linear_attn.in_proj_a", 0);
+                gdn.in_proj_qkvzba = fuse_linears({qkv, z, b, a});
+                gdn.out_proj = load_linear(wmap, p + ".linear_attn.out_proj", 0);
 
                 mx::array cw = must_get(wmap, p + ".linear_attn.conv1d.weight");
                 if (cw.shape(1) == 1 && cw.shape(2) == 4) {
-                    cw = mx::contiguous(mx::swapaxes(cw, 1, 2));
+                    cw = mx::squeeze(cw, 1);
+                } else {
+                    cw = mx::squeeze(cw, -1);
                 }
-                gdn.conv1d_weight = cw;
+                gdn.conv1d_weight_2d = mx::contiguous(mx::transpose(cw)); // [4, 6144] tap-major coalesced!
                 gdn.A_log = must_get(wmap, p + ".linear_attn.A_log");
                 gdn.dt_bias = must_get(wmap, p + ".linear_attn.dt_bias");
                 gdn.norm_weight = must_get(wmap, p + ".linear_attn.norm.weight");
@@ -825,21 +932,20 @@ private:
                 erase_linear_keys(wmap, p + ".linear_attn.in_proj_a");
                 erase_linear_keys(wmap, p + ".linear_attn.out_proj");
 
-                gdn.in_proj_qkvz.collect_eval(to_eval);
-                gdn.in_proj_ba.collect_eval(to_eval);
+                gdn.in_proj_qkvzba.collect_eval(to_eval);
                 gdn.out_proj.collect_eval(to_eval);
-                to_eval.push_back(gdn.conv1d_weight);
+                to_eval.push_back(gdn.conv1d_weight_2d);
                 to_eval.push_back(gdn.A_log);
                 to_eval.push_back(gdn.dt_bias);
                 to_eval.push_back(gdn.norm_weight);
                 lyr.linear_attn = std::move(gdn);
             } else {
                 TextTowerFullAttnLayer fa;
-                auto qp = load_linear(wmap, p + ".self_attn.q_proj", qbits);
-                auto kp = load_linear(wmap, p + ".self_attn.k_proj", qbits);
-                auto vp = load_linear(wmap, p + ".self_attn.v_proj", qbits);
+                auto qp = load_linear(wmap, p + ".self_attn.q_proj", 0);
+                auto kp = load_linear(wmap, p + ".self_attn.k_proj", 0);
+                auto vp = load_linear(wmap, p + ".self_attn.v_proj", 0);
                 fa.qkv_proj = fuse_linears({qp, kp, vp});
-                fa.o_proj = load_linear(wmap, p + ".self_attn.o_proj", qbits);
+                fa.o_proj = load_linear(wmap, p + ".self_attn.o_proj", 0);
                 fa.q_norm = must_get(wmap, p + ".self_attn.q_norm.weight");
                 fa.k_norm = must_get(wmap, p + ".self_attn.k_norm.weight");
 
@@ -863,9 +969,10 @@ private:
         mx::eval(to_eval);
     }
 
-    static mx::array lookup_or_encode_text(
-        const CausalTextTower& tower,
-        std::list< std::pair<TokenVec, mx::array> >& lru,
+    mx::array lookup_or_encode_text(
+        const std::string& enc_name,
+        const std::optional<CausalTextTower>& resident_tower,
+        std::list<std::pair<TokenVec, mx::array>>& lru,
         const TokenVec& ids) {
         for (auto it = lru.begin(); it != lru.end(); ++it) {
             if (it->first == ids) {
@@ -874,8 +981,20 @@ private:
                 return hit;
             }
         }
-        mx::array encoded = mx::contiguous(tower.encode(ids));
-        mx::eval(encoded);
+        mx::array encoded{0.0f};
+        if (resident_tower.has_value()) {
+            encoded = mx::contiguous(resident_tower->encode(ids, zero_gdn_state_));
+            mx::eval(encoded);
+        } else {
+            // Low-RAM on-demand BF16 encode -> release immediately!
+            auto [wmap, _m] = mx::load_safetensors(weights_path_.string());
+            CausalTextTower tmp;
+            load_text_tower(wmap, enc_name, tmp);
+            wmap.clear();
+            encoded = mx::contiguous(tmp.encode(ids, zero_gdn_state_));
+            mx::eval(encoded);
+            mx::clear_cache();
+        }
         if (lru.size() >= 8) lru.pop_back();
         lru.emplace_front(ids, encoded);
         return encoded;
@@ -900,7 +1019,7 @@ private:
         const std::optional<mx::array>& attn_mask,
         int audio_start,
         int valid_end,
-        const std::optional<mx::array>& audio_valid_mask) const {
+        const std::optional<mx::array>& audio_valid_mask_2d) const {
         int model_frames = latent_f32.shape(0);
         mx::array target = target_proj_.forward(mx::astype(latent_f32, mx::bfloat16)); // [model_frames, 2048]
         mx::array patches = mx::concatenate({target, static_feat}, 1);                 // [model_frames, 8192]
@@ -912,15 +1031,22 @@ private:
             mx::bfloat16); // [1, 256]
         mx::array t_emb = t_mlp_2_.forward(silu(t_mlp_0_.forward(t_sin))); // [1, 2048]
 
-        mx::array seq = mx::expand_dims(mx::concatenate({text_prefix, t_emb, audio}, 0), 0); // [1, L_total, 2048]
-        for (const auto& lyr : backbone_layers_) {
-            seq = lyr.forward(seq, attn_mask, audio_start, valid_end, audio_valid_mask);
+        mx::array seq = mx::concatenate({text_prefix, t_emb, audio}, 0); // 2D [L_total, 2048] BF16!
+        mx::array norm_in = metal_ops::fused_offset_rms_norm(seq, backbone_layers_[0].input_layernorm);
+        const size_t n_layers = backbone_layers_.size();
+        for (size_t i = 0; i + 1 < n_layers; ++i) {
+            auto [next_seq, next_norm] = backbone_layers_[i].forward_fused(
+                seq, norm_in, backbone_layers_[i + 1].input_layernorm,
+                attn_mask, audio_start, valid_end, zero_gdn_state_, use_metal4_, 0);
+            seq = std::move(next_seq);
+            norm_in = std::move(next_norm);
         }
-
-        int L_total = seq.shape(1);
-        mx::array norm_out = metal_ops::fused_offset_rms_norm(seq, final_norm_);
-        mx::array audio_hidden = mx::squeeze(
-            mx::slice(norm_out, {0, L_total - model_frames, 0}, {1, L_total, 2048}), 0);
+        // Final layer: slice strictly to audio rows BEFORE gate_up + SwiGLU + down_proj + final_norm!
+        auto [_unused_aud, audio_hidden] = backbone_layers_.back().forward_fused(
+            seq, norm_in, final_norm_, attn_mask, audio_start, valid_end,
+            zero_gdn_state_, use_metal4_, model_frames);
+        (void)_unused_aud;
+        (void)audio_valid_mask_2d;
 
         // Remember: proj_out.weight is [in=2048, out=2048] (NO transpose!)
         mx::array expanded = mx::add(mx::matmul(audio_hidden, proj_out_weight_), proj_out_bias_);

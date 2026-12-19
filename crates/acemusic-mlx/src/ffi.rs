@@ -65,6 +65,51 @@ pub enum LmStage {
     Music = 2,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[repr(i32)]
+pub enum DitSampler {
+    /// Official ACE-Music-V1-Flash default: 2nd-order explicit Midpoint (16 steps = 32 NFE).
+    #[default]
+    Midpoint = 0,
+    /// Variable-step 3rd-order Adams-Bashforth (15 steps = 16 NFE).
+    Ab3 = 1,
+    /// Reference 1st-order Euler (50 steps = 50 NFE).
+    Euler = 2,
+}
+
+impl DitSampler {
+    pub fn default_steps(self) -> u32 {
+        match self {
+            DitSampler::Midpoint => 16,
+            DitSampler::Ab3 => 15,
+            DitSampler::Euler => 50,
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "midpoint" | "mid" => Some(DitSampler::Midpoint),
+            "ab3" => Some(DitSampler::Ab3),
+            "euler" => Some(DitSampler::Euler),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DitWindowOutput {
+    pub latents_f32: Vec<f32>, // [num_frames * 128]
+    pub dit_sec: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodeOutput {
+    pub pcm_interleaved_f32: Vec<f32>, // [pcm_frames * 2]
+    pub pcm_frames: usize,
+    pub decoder_sec: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct LmSampleOptions<'a> {
     pub stage: LmStage,
@@ -243,6 +288,40 @@ mod raw {
             out_pcm_interleaved_f32: *mut *mut c_float,
             out_pcm_frames: *mut usize,
             out_dit_sec: *mut f64,
+            out_decoder_sec: *mut f64,
+            err_buf: *mut c_char,
+            err_buf_len: usize,
+        ) -> i32;
+
+        pub fn acemusic_mlx_dit_generate_window(
+            handle: *mut AceMusicMlxHandle,
+            condition_id: i32,
+            music_codes: *const i32,
+            num_frames: usize,
+            ref_latents: *const c_float,
+            overlap_frames: usize,
+            redo_frames: usize,
+            seed: u64,
+            sampler: i32,
+            steps: i32,
+            cfg_scale: c_float,
+            dynamic_unpadded: i32,
+            full_context: i32,
+            cancel_cb: AceCancelCallback,
+            cancel_user_data: *mut c_void,
+            out_latents_f32: *mut *mut c_float,
+            out_dit_sec: *mut f64,
+            err_buf: *mut c_char,
+            err_buf_len: usize,
+        ) -> i32;
+
+        pub fn acemusic_mlx_decode_last_latents(
+            handle: *mut AceMusicMlxHandle,
+            decode_start_sample: usize,
+            decode_end_sample: usize,
+            first_piece_only: i32,
+            out_pcm_interleaved_f32: *mut *mut c_float,
+            out_pcm_frames: *mut usize,
             out_decoder_sec: *mut f64,
             err_buf: *mut c_char,
             err_buf_len: usize,
@@ -686,6 +765,159 @@ impl NativeMlxHandle {
                 decode_start_sample,
                 is_cancelled,
             );
+            Err(AceError::NativeUnavailable)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dit_generate_window(
+        &self,
+        condition_id: i32,
+        music_codes: &[i32],
+        ref_latents: Option<&[f32]>,
+        overlap_frames: usize,
+        redo_frames: usize,
+        seed: u64,
+        sampler: DitSampler,
+        steps: i32,
+        cfg_scale: f32,
+        dynamic_unpadded: bool,
+        full_context: bool,
+        is_cancelled: Option<&dyn Fn() -> bool>,
+    ) -> AceResult<DitWindowOutput> {
+        #[cfg(has_mlx_native)]
+        {
+            let mut out_lat: *mut c_float = std::ptr::null_mut();
+            let mut dit_sec: f64 = 0.0;
+            let mut err = [0 as c_char; 1024];
+
+            let mut cb_box: Option<&dyn Fn() -> bool> = is_cancelled;
+            let (cb_fn, cb_ud): (raw::AceCancelCallback, *mut c_void) = match cb_box.as_mut() {
+                Some(f) => (
+                    Some(trampoline_cancel),
+                    (f as *mut &dyn Fn() -> bool).cast(),
+                ),
+                None => (None, std::ptr::null_mut()),
+            };
+
+            let ref_ptr = match ref_latents {
+                Some(s) if !s.is_empty() && overlap_frames > 0 => s.as_ptr(),
+                _ => std::ptr::null(),
+            };
+
+            let rc = unsafe {
+                raw::acemusic_mlx_dit_generate_window(
+                    self.ptr,
+                    condition_id,
+                    music_codes.as_ptr(),
+                    music_codes.len(),
+                    ref_ptr,
+                    overlap_frames,
+                    redo_frames,
+                    seed,
+                    sampler as i32,
+                    steps,
+                    cfg_scale,
+                    if dynamic_unpadded { 1 } else { 0 },
+                    if full_context { 1 } else { 0 },
+                    cb_fn,
+                    cb_ud,
+                    &mut out_lat,
+                    &mut dit_sec,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+
+            if rc != 0 {
+                let msg = c_buf_to_string(&err);
+                if msg.contains("cancelled") {
+                    return Err(AceError::Cancelled);
+                }
+                return Err(AceError::Inference(msg));
+            }
+
+            let lat_len = music_codes.len() * 128;
+            let lat_vec = if !out_lat.is_null() && lat_len > 0 {
+                unsafe { std::slice::from_raw_parts(out_lat, lat_len) }.to_vec()
+            } else {
+                Vec::new()
+            };
+            unsafe { raw::acemusic_mlx_free_f32(out_lat) };
+
+            Ok(DitWindowOutput {
+                latents_f32: lat_vec,
+                dit_sec,
+            })
+        }
+        #[cfg(not(has_mlx_native))]
+        {
+            let _ = (
+                condition_id,
+                music_codes,
+                ref_latents,
+                overlap_frames,
+                redo_frames,
+                seed,
+                sampler,
+                steps,
+                cfg_scale,
+                dynamic_unpadded,
+                full_context,
+                is_cancelled,
+            );
+            Err(AceError::NativeUnavailable)
+        }
+    }
+
+    pub fn decode_last_latents(
+        &self,
+        decode_start_sample: usize,
+        decode_end_sample: usize,
+        first_piece_only: bool,
+    ) -> AceResult<DecodeOutput> {
+        #[cfg(has_mlx_native)]
+        {
+            let mut out_pcm: *mut c_float = std::ptr::null_mut();
+            let mut out_frames: usize = 0;
+            let mut dec_sec: f64 = 0.0;
+            let mut err = [0 as c_char; 1024];
+
+            let rc = unsafe {
+                raw::acemusic_mlx_decode_last_latents(
+                    self.ptr,
+                    decode_start_sample,
+                    decode_end_sample,
+                    if first_piece_only { 1 } else { 0 },
+                    &mut out_pcm,
+                    &mut out_frames,
+                    &mut dec_sec,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+
+            if rc != 0 {
+                return Err(AceError::Inference(c_buf_to_string(&err)));
+            }
+
+            let pcm_len = out_frames * 2;
+            let pcm_vec = if !out_pcm.is_null() && pcm_len > 0 {
+                unsafe { std::slice::from_raw_parts(out_pcm, pcm_len) }.to_vec()
+            } else {
+                Vec::new()
+            };
+            unsafe { raw::acemusic_mlx_free_f32(out_pcm) };
+
+            Ok(DecodeOutput {
+                pcm_interleaved_f32: pcm_vec,
+                pcm_frames: out_frames,
+                decoder_sec: dec_sec,
+            })
+        }
+        #[cfg(not(has_mlx_native))]
+        {
+            let _ = (decode_start_sample, decode_end_sample, first_piece_only);
             Err(AceError::NativeUnavailable)
         }
     }

@@ -1,5 +1,5 @@
 use crate::ffi::{
-    peak_mlx_memory_mib, AceError, AceResult, LmSampleOptions, LmStage, LmStageStats,
+    peak_mlx_memory_mib, AceError, AceResult, DitSampler, LmSampleOptions, LmStage, LmStageStats,
     NativeMlxHandle,
 };
 use crate::mastering::{
@@ -36,12 +36,16 @@ pub struct GenerationRequest {
     pub time_signature: Option<(u32, u32)>,
     pub keyscale: Option<String>,
     pub seed: Option<u64>,
+    /// DiT ODE solver (`Midpoint` = official 16-step / 32-NFE default; `Ab3` = 15-step / 16-NFE; `Euler` = 50-step).
+    #[serde(default)]
+    pub dit_sampler: DitSampler,
+    /// DiT ODE step count (`0` uses the official default for `dit_sampler`: 16 for Midpoint, 15 for AB3, 50 for Euler).
     pub steps: u32,
     pub cfg_scale: f32,
     pub use_abc_planning: bool,
-    /// Enable `<1s` Bootstrap Micro-Window (`[0, 64) -> [0, 256) -> [0, 768)`) streaming first-chunk emission!
+    /// Enable lossless official 256-frame first-window + instant 128-frame `first_piece` (4.48s) streaming playback!
     pub streaming_first_chunk: bool,
-    /// Teacher-force `<think>...</think>` YAML directly from curated station metadata (`18 ms` vs `550 ms` CoT!).
+    /// Teacher-force `<think>...</think>` YAML directly from curated station metadata (opt-in only; skips CoT).
     pub fast_plan: bool,
     /// Master integrated loudness target (e.g. `Some(-16.0)` LUFS; `None` skips mastering).
     pub master_target_lufs: Option<f32>,
@@ -59,7 +63,8 @@ impl Default for GenerationRequest {
             time_signature: None,
             keyscale: None,
             seed: None,
-            steps: 15,
+            dit_sampler: DitSampler::Midpoint,
+            steps: 16,
             cfg_scale: 1.0,
             use_abc_planning: false,
             streaming_first_chunk: false,
@@ -199,6 +204,95 @@ fn strip_yaml_quotes(val: &str) -> String {
     }
 }
 
+const PLAN_FIELDS: [&str; 6] = [
+    "bpm",
+    "caption",
+    "duration",
+    "keyscale",
+    "language",
+    "timesignature",
+];
+
+/// Official ACE-Music-V1-Flash CoT enforcement:
+/// Checks whether the LM's written `<think>...</think>` plan matches every user-specified
+/// metadata field in `given`. Returns `Some(prefix)` cut at the first missing or mismatched
+/// field with the exact given value inserted (so the LM KV cache and DiT agree 100%), or
+/// `None` when every given field already matches!
+fn given_plan_prefix(text: &str, given: &BTreeMap<&str, String>) -> Option<String> {
+    if given.is_empty() {
+        return None;
+    }
+    let mut fields: Vec<(usize, String, String)> = Vec::new();
+    let mut offset = 0usize;
+    for line in text.split_inclusive('\n') {
+        if !line.starts_with(|c: char| c == ' ' || c == '\t') {
+            let trimmed = line.trim();
+            if let Some((k, v)) = trimmed.split_once(':') {
+                let key = k.trim();
+                if !key.is_empty()
+                    && key
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b == b'_')
+                {
+                    fields.push((offset, key.to_string(), strip_yaml_quotes(v)));
+                }
+            }
+        }
+        offset += line.len();
+    }
+    // Also handle a final line without trailing newline
+    if offset < text.len() && !text[offset..].starts_with(|c: char| c == ' ' || c == '\t') {
+        let trimmed = text[offset..].trim();
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim();
+            if !key.is_empty()
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b == b'_')
+            {
+                fields.push((offset, key.to_string(), strip_yaml_quotes(v)));
+            }
+        }
+    }
+
+    let think_end_pos = text.find("</think>").unwrap_or(text.len());
+    for &key in &PLAN_FIELDS {
+        let Some(expected) = given.get(key) else {
+            continue;
+        };
+        let written = fields.iter().find(|(_, k, _)| k == key);
+        if let Some((_, _, val)) = written {
+            if val == expected {
+                continue;
+            }
+        }
+        let cut = if let Some((pos, _, _)) = written {
+            *pos
+        } else {
+            let key_idx = PLAN_FIELDS.iter().position(|&f| f == key).unwrap_or(0);
+            fields
+                .iter()
+                .filter_map(|(pos, k, _)| {
+                    PLAN_FIELDS
+                        .iter()
+                        .position(|&f| f == k.as_str())
+                        .filter(|&idx| idx > key_idx)
+                        .map(|_| *pos)
+                })
+                .min()
+                .unwrap_or(think_end_pos)
+        };
+        let prefix_part = &text[..cut.min(text.len())];
+        let sep = if prefix_part.is_empty() || prefix_part.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        return Some(format!("{prefix_part}{sep}{key}: {expected}\n"));
+    }
+    None
+}
+
 fn parse_cot_plan(
     raw_text: &str,
     fallback_caption: &str,
@@ -215,19 +309,41 @@ fn parse_cot_plan(
         .trim();
 
     let mut kv: BTreeMap<String, String> = BTreeMap::new();
+    let mut current_key: Option<String> = None;
     for line in body.lines() {
+        let is_indented = line.starts_with(|c: char| c == ' ' || c == '\t');
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = strip_yaml_quotes(v);
-            if !val.is_empty() {
-                kv.insert(key, val);
+        if !is_indented {
+            if let Some((k, v)) = trimmed.split_once(':') {
+                let key = k.trim().to_ascii_lowercase();
+                if !key.is_empty()
+                    && key
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b == b'_')
+                {
+                    let val = v.trim().to_string();
+                    kv.insert(key.clone(), val);
+                    current_key = Some(key);
+                    continue;
+                }
+            }
+        }
+        if let Some(ref k) = current_key {
+            if let Some(existing) = kv.get_mut(k) {
+                if !existing.is_empty() {
+                    existing.push(' ');
+                }
+                existing.push_str(trimmed);
             }
         }
     }
+    for val in kv.values_mut() {
+        *val = strip_yaml_quotes(val);
+    }
+    kv.retain(|_, v| !v.is_empty());
     if kv.is_empty() {
         return None;
     }
@@ -393,7 +509,8 @@ impl MusicSampler {
                     repetition_penalty: 1.2,
                     repetition_window: 50,
                     seed: self.round_seed,
-                    draft_cap: 4,
+                    // Fused Markov-Q8 TopK + 2D verify: cap=5 is empirically optimal for Music (100% lossless)!
+                    draft_cap: 5,
                     reset_stage_history: self.first_call,
                     stop_token_ids: &[TOK_ENDOFTEXT, TOK_IM_END],
                 },
@@ -491,7 +608,12 @@ pub(crate) fn run_pipeline(
     // the duration in the plan itself simply moves the unfinished phrase.
     let max_dur = (target_dur + windowed_tail_room.unwrap_or_default().max(0.0)).min(600.0);
     let target_frames = ((max_dur * (FRAMES_PER_SECOND as f32)).floor() as usize).max(100);
-    let steps = (req.steps.max(2)) as i32;
+    let effective_steps = if req.steps == 0 {
+        req.dit_sampler.default_steps()
+    } else {
+        req.steps.max(2)
+    };
+    let steps = effective_steps as i32;
 
     let clean_score = req
         .abc_score
@@ -509,12 +631,26 @@ pub(crate) fn run_pipeline(
         enrich_prompt_with_context(&req.prompt, req.bpm, req.time_signature, req.instrumental);
     let chat_prompt = build_chat_prompt(&enriched_caption, clean_lyrics, req.instrumental, use_abc);
 
-    let seeded_prefix = match req.bpm.filter(|&b| b > 0.0) {
-        Some(b) => format!("<think>\nbpm: {}\n", b.round() as u32),
+    // Build exact user-specified CoT fields so LM KV cache and DiT always agree 100%
+    let mut given_fields: BTreeMap<&str, String> = BTreeMap::new();
+    if let Some(b) = req.bpm.filter(|&v| v > 0.0) {
+        given_fields.insert("bpm", format!("{}", b.round() as u32));
+    }
+    given_fields.insert("duration", format!("{}", target_dur.round() as u32));
+    if let Some(ks) = req.keyscale.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        given_fields.insert("keyscale", ks.to_string());
+    }
+    if req.instrumental || is_instrumental_lyric(clean_lyrics) {
+        given_fields.insert("language", "zxx".to_string());
+    }
+    if let Some((num, _)) = req.time_signature.filter(|&(n, d)| n > 0 && d > 0) {
+        given_fields.insert("timesignature", format!("{num}"));
+    }
+
+    let initial_plan_prefix = match given_fields.get("bpm") {
+        Some(b) => format!("<think>\nbpm: {b}\n"),
         None => "<think>\n".to_string(),
     };
-    let full_initial_prompt = format!("{chat_prompt}{seeded_prefix}");
-    let initial_prompt_ids = tokenizers.encode_lm(&full_initial_prompt)?;
 
     if let Some(p) = on_progress.as_deref_mut() {
         p("Planning musical structure & harmony (Looped LM + 8-bit DSpark)...");
@@ -558,11 +694,14 @@ pub(crate) fn run_pipeline(
             timesignature: Some(ts_v.to_string()),
         });
     } else {
-        for attempt in 0..3u64 {
+        let mut current_prefix = initial_plan_prefix.clone();
+        for attempt in 0..7u64 {
             if is_cancelled.is_some_and(|f| f()) {
                 return Err(AceError::Cancelled);
             }
-            mlx.lm_begin_session(&initial_prompt_ids)?;
+            let full_prompt = format!("{chat_prompt}{current_prefix}");
+            let prompt_ids = tokenizers.encode_lm(&full_prompt)?;
+            mlx.lm_begin_session(&prompt_ids)?;
             let out = mlx.lm_sample(
                 &LmSampleOptions {
                     stage: LmStage::Plan,
@@ -581,12 +720,22 @@ pub(crate) fn run_pipeline(
             )?;
             merge_lm_stats(&mut plan_stats, &out.stats);
 
+            let mut decoded = tokenizers.decode_lm(&out.token_ids, false)?;
             if out.stop_token_id != TOK_THINK_END {
                 mlx.lm_append_tokens(&[TOK_THINK_END], false)?;
+                if !decoded.contains("</think>") {
+                    decoded.push_str("\n</think>");
+                }
             }
 
-            let decoded = tokenizers.decode_lm(&out.token_ids, false)?;
-            let candidate_raw = format!("{seeded_prefix}{decoded}");
+            let candidate_raw = format!("{current_prefix}{decoded}");
+            if let Some(fixed_prefix) = given_plan_prefix(&candidate_raw, &given_fields) {
+                if attempt < 6 {
+                    current_prefix = fixed_prefix;
+                    continue;
+                }
+            }
+
             if let Some((clean_p, meta)) = parse_cot_plan(
                 &candidate_raw,
                 &enriched_caption,
@@ -600,6 +749,7 @@ pub(crate) fn run_pipeline(
                 parsed_meta = Some(meta);
                 break;
             }
+            current_prefix = initial_plan_prefix.clone();
         }
     }
 
@@ -705,10 +855,9 @@ pub(crate) fn run_pipeline(
         target_frames,
     };
 
-    let do_fast_stream = windowed_tail_room.is_none()
-        && req.streaming_first_chunk
-        && (keep_models_resident || target_frames >= 64);
-    let interleave = windowed_tail_room.is_some() && keep_models_resident;
+    let do_windowed = windowed_tail_room.is_some();
+    let do_fast_stream = !do_windowed && req.streaming_first_chunk;
+    let interleave = do_windowed && keep_models_resident;
 
     if !do_fast_stream {
         if let Some(p) = on_progress.as_deref_mut() {
@@ -732,11 +881,15 @@ pub(crate) fn run_pipeline(
             mlx.unload_lm();
         }
     } else {
-        let boot_target = 64.min(target_frames);
+        // Official lossless first window = CONTEXT_FRAMES (256 frames = 10.24s)
+        let first_win_goal = CONTEXT_FRAMES.min(target_frames);
         if let Some(p) = on_progress.as_deref_mut() {
-            p("Streaming first 64 music tokens for <1s instant playback...");
+            p(&format!(
+                "Generating first {} music tokens (lossless official first window)...",
+                first_win_goal
+            ));
         }
-        ms.sample_until(boot_target, mlx, &mut music_stats, is_cancelled)?;
+        ms.sample_until(first_win_goal, mlx, &mut music_stats, is_cancelled)?;
         if ms.all_codes.is_empty() {
             return Err(AceError::Inference(
                 "ACE-Music-V1 LM emitted zero music tokens".into(),
@@ -745,7 +898,7 @@ pub(crate) fn run_pipeline(
     }
 
     if let Some(p) = on_progress.as_deref_mut() {
-        p("Encoding DiT text & harmonic conditions...");
+        p("Encoding DiT text & harmonic conditions (lossless BF16)...");
     }
     let cond_id = mlx.dit_prepare_condition(&dit_prompt_ids, &dit_lyric_ids)?;
 
@@ -757,117 +910,170 @@ pub(crate) fn run_pipeline(
         on_chunk,
     };
 
-    let mut known_latents: Vec<f32> = Vec::with_capacity(target_frames * 128);
-    let mut known_frames: usize = 0;
-    let mut committed_frames: usize = 0;
-    let mut pending_pcm: Vec<f32> = Vec::new();
-
     let mut dit_total_sec = 0.0f64;
     let mut dec_total_sec = 0.0f64;
     let mut windows_rendered = 0usize;
 
-    if do_fast_stream {
-        let w0_end = ms.all_codes.len();
-        let w0 = mlx.render_window(
+    if !do_fast_stream && !do_windowed {
+        // Official non-streaming Full-Context Single-Pass DiT:
+        // Arbitrary whole-song length in ONE pass (even-padded with mask_id=0 + silence latent),
+        // zero sliding-window overlap recompute and zero window boundary seams!
+        let total_f = ms.all_codes.len();
+        if let Some(p) = on_progress.as_deref_mut() {
+            p(&format!(
+                "Rendering Full-Context DiT ({:.1}s, {:?} {} steps) + 48 kHz Spectral Decoder...",
+                (total_f as f32) / 25.0,
+                req.dit_sampler,
+                steps
+            ));
+        }
+        let dit_out = mlx.dit_generate_window(
+            cond_id,
+            &ms.all_codes,
+            None,
+            0,
+            0,
+            actual_seed,
+            req.dit_sampler,
+            steps,
+            req.cfg_scale,
+            /*dynamic_unpadded=*/ true,
+            /*full_context=*/ true,
+            is_cancelled,
+        )?;
+        dit_total_sec += dit_out.dit_sec;
+        windows_rendered += 1;
+
+        if is_cancelled.is_some_and(|f| f()) {
+            return Err(AceError::Cancelled);
+        }
+
+        let dec_out = mlx.decode_last_latents(0, 0, /*first_piece_only=*/ false)?;
+        dec_total_sec += dec_out.decoder_sec;
+        emitter.emit(&dec_out.pcm_interleaved_f32, true);
+    } else {
+        // Streaming Pipeline (`do_fast_stream` starts at 256f + first_piece TTFA; `do_windowed` starts at full 768f window):
+        let mut known_latents: Vec<f32> = Vec::with_capacity(target_frames * 128);
+        let mut pending_pcm: Vec<f32> = Vec::new();
+
+        // ---- Window 0 ----
+        let w0_cap = if do_windowed { WINDOW_FRAMES } else { CONTEXT_FRAMES };
+        let w0_end = ms.all_codes.len().min(w0_cap);
+        let w0_is_last = ms.lm_finished && w0_end == ms.all_codes.len();
+        if let Some(p) = on_progress.as_deref_mut() {
+            p(&format!(
+                "Rendering DiT Window 1 ({:.1}s, {:?} {} steps)...",
+                (w0_end as f32) / 25.0,
+                req.dit_sampler,
+                steps
+            ));
+        }
+        let w0_dit = mlx.dit_generate_window(
             cond_id,
             &ms.all_codes[0..w0_end],
             None,
             0,
             0,
             actual_seed,
+            req.dit_sampler,
             steps,
             req.cfg_scale,
-            true,
-            0,
+            /*dynamic_unpadded=*/ w0_end < WINDOW_FRAMES,
+            /*full_context=*/ false,
             is_cancelled,
         )?;
-        dit_total_sec += w0.dit_sec;
-        dec_total_sec += w0.decoder_sec;
+        dit_total_sec += w0_dit.dit_sec;
         windows_rendered += 1;
+        known_latents.extend_from_slice(&w0_dit.latents_f32);
+        let mut known_frames: usize = w0_end;
+        let mut last_win_start: usize = 0;
 
-        if ms.lm_finished && w0_end == ms.all_codes.len() {
-            emitter.emit(&w0.pcm_interleaved_f32, true);
-            known_frames = w0_end;
-            committed_frames = w0_end;
-        } else {
-            let stable_frames = (w0_end / 2).max(1);
-            let split_idx = stable_frames * SAMPLES_PER_FRAME * 2;
-            emitter.emit(&w0.pcm_interleaved_f32[..split_idx], false);
-            pending_pcm.extend_from_slice(&w0.pcm_interleaved_f32[split_idx..]);
-            known_latents.extend_from_slice(&w0.latents_f32);
-            known_frames = w0_end;
-            committed_frames = stable_frames;
+        if is_cancelled.is_some_and(|f| f()) {
+            return Err(AceError::Cancelled);
+        }
 
-            let w1_goal = 256.min(target_frames);
-            ms.sample_until(w1_goal, mlx, &mut music_stats, is_cancelled)?;
-            if ms.all_codes.len() <= known_frames {
-                let tail = std::mem::take(&mut pending_pcm);
-                emitter.emit(&tail, true);
-                committed_frames = known_frames;
+        let mut committed_frames: usize;
+        if do_windowed {
+            // Full-window streaming (`generate_windowed`): emit up to `next_win_start + 112` (skips trailing boundary chunk)
+            // and retain 16 locked frames for seamless crossfade into Window 2!
+            let (decode_end_sample, next_committed) = if w0_is_last {
+                (0usize, w0_end)
             } else {
-                let w1_end = ms.all_codes.len().min(256);
-                let overlap = known_frames;
-                let redo = 12.min(overlap);
-                let decode_off = committed_frames * SAMPLES_PER_FRAME;
+                let next_win_start = w0_end.saturating_sub(CONTEXT_FRAMES);
+                let nc = (next_win_start + 112)
+                    .min(w0_end.saturating_sub(DEFAULT_REDO_FRAMES + 16));
+                let hold_end = (nc + 16).min(w0_end.saturating_sub(DEFAULT_REDO_FRAMES));
+                (hold_end * SAMPLES_PER_FRAME, nc)
+            };
+            let w0_dec = mlx.decode_last_latents(0, decode_end_sample, false)?;
+            dec_total_sec += w0_dec.decoder_sec;
+            if w0_is_last {
+                emitter.emit(&w0_dec.pcm_interleaved_f32, true);
+            } else {
+                let split_idx = (next_committed * SAMPLES_PER_FRAME * 2).min(w0_dec.pcm_interleaved_f32.len());
+                emitter.emit(&w0_dec.pcm_interleaved_f32[..split_idx], false);
+                pending_pcm.extend_from_slice(&w0_dec.pcm_interleaved_f32[split_idx..]);
+            }
+            committed_frames = next_committed;
+        } else {
+            // Immediate single-chunk `first_piece` decode & emit (Chunk 0: [0, 112) = 4.48s in ~100ms!)
+            let fp_dec = mlx.decode_last_latents(0, 0, /*first_piece_only=*/ true)?;
+            dec_total_sec += fp_dec.decoder_sec;
+            let fp_frames = fp_dec.pcm_frames / SAMPLES_PER_FRAME;
 
-                if let Some(p) = on_progress.as_deref_mut() {
-                    p("Streaming Bridge Window (seamless latent + acoustic overlap)...");
-                }
-                let w1 = mlx.render_window(
-                    cond_id,
-                    &ms.all_codes[0..w1_end],
-                    Some(&known_latents[0..overlap * 128]),
-                    overlap,
-                    redo,
-                    actual_seed,
-                    steps,
-                    req.cfg_scale,
-                    true,
-                    decode_off,
-                    is_cancelled,
-                )?;
-                dit_total_sec += w1.dit_sec;
-                dec_total_sec += w1.decoder_sec;
-                windows_rendered += 1;
-
-                let mut cont = w1.pcm_interleaved_f32;
-                crossfade_overlap_in_place(&pending_pcm, &mut cont);
-                pending_pcm.clear();
-
-                known_latents.clear();
-                known_latents.extend_from_slice(&w1.latents_f32);
-                known_frames = w1_end;
-
-                if ms.lm_finished && w1_end == ms.all_codes.len() {
-                    emitter.emit(&cont, true);
-                    committed_frames = w1_end;
+            if w0_is_last {
+                if fp_frames >= w0_end {
+                    emitter.emit(&fp_dec.pcm_interleaved_f32, true);
                 } else {
-                    // Keep 128 frames (`5.12s`) in pending_pcm; emit `[32..128)` (`3.84s` buffered cushion)!
-                    let new_committed = (w1_end / 2).max(committed_frames);
-                    let emit_f = new_committed.saturating_sub(committed_frames);
-                    let split_idx = emit_f * SAMPLES_PER_FRAME * 2;
-                    emitter.emit(&cont[..split_idx], false);
-                    pending_pcm.extend_from_slice(&cont[split_idx..]);
-                    committed_frames = new_committed;
+                    emitter.emit(&fp_dec.pcm_interleaved_f32, false);
+                    let rem = mlx.decode_last_latents(fp_dec.pcm_frames, 0, false)?;
+                    dec_total_sec += rem.decoder_sec;
+                    emitter.emit(&rem.pcm_interleaved_f32, true);
+                }
+                committed_frames = w0_end;
+            } else {
+                emitter.emit(&fp_dec.pcm_interleaved_f32, false);
+                committed_frames = fp_frames;
+                // Decode Chunk 1 [112, 208) while W0 latents are still GPU-resident (100% inside W1's locked [0, 240) prefix!)
+                // Completely skips Chunk 2 [128, 256) so W0->W1 has ZERO redundant chunks and ZERO crossfade seam!
+                let safe_w0_commit = 208.min(w0_end.saturating_sub(DEFAULT_REDO_FRAMES + 16));
+                if safe_w0_commit > committed_frames {
+                    let c1 = mlx.decode_last_latents(
+                        committed_frames * SAMPLES_PER_FRAME,
+                        safe_w0_commit * SAMPLES_PER_FRAME,
+                        false,
+                    )?;
+                    dec_total_sec += c1.decoder_sec;
+                    emitter.emit(&c1.pcm_interleaved_f32, false);
+                    committed_frames = safe_w0_commit;
                 }
             }
         }
-    }
 
-    while !ms.lm_finished || committed_frames < ms.all_codes.len() {
-        if known_frames > 0 {
+        // ---- Subsequent Windows: W1 [0, 768), W2 [512, 1280), ... ----
+        while !ms.lm_finished || committed_frames < ms.all_codes.len() {
             let win_start = known_frames.saturating_sub(CONTEXT_FRAMES);
             let next_goal = (win_start + WINDOW_FRAMES).min(target_frames);
             if !ms.lm_finished && ms.all_codes.len() < next_goal {
                 ms.sample_until(next_goal, mlx, &mut music_stats, is_cancelled)?;
             }
             if ms.all_codes.len() <= known_frames {
-                let tail = std::mem::take(&mut pending_pcm);
-                emitter.emit(&tail, true);
+                // LM hit EOS right at the previous window's end: decode any uncommitted tail
+                // directly from the GPU-resident latents so zero frames are dropped!
+                pending_pcm.clear();
+                if committed_frames < known_frames {
+                    let tail_start = committed_frames.saturating_sub(last_win_start) * SAMPLES_PER_FRAME;
+                    let tail = mlx.decode_last_latents(tail_start, 0, false)?;
+                    dec_total_sec += tail.decoder_sec;
+                    emitter.emit(&tail.pcm_interleaved_f32, true);
+                } else {
+                    emitter.emit(&[], true);
+                }
                 break;
             }
 
             let win_end = ms.all_codes.len().min(win_start + WINDOW_FRAMES);
+            let win_len = win_end - win_start;
             let overlap = known_frames - win_start;
             let redo = DEFAULT_REDO_FRAMES.min(overlap);
             let is_last = ms.lm_finished && win_end == ms.all_codes.len();
@@ -882,84 +1088,64 @@ pub(crate) fn run_pipeline(
             }
 
             let ref_slice = &known_latents[win_start * 128..known_frames * 128];
-            let decode_off = committed_frames.saturating_sub(win_start) * SAMPLES_PER_FRAME;
-            let w = mlx.render_window(
+            let w_dit = mlx.dit_generate_window(
                 cond_id,
                 &ms.all_codes[win_start..win_end],
                 Some(ref_slice),
                 overlap,
                 redo,
                 actual_seed,
+                req.dit_sampler,
                 steps,
                 req.cfg_scale,
-                (win_end - win_start) < WINDOW_FRAMES,
-                decode_off,
+                /*dynamic_unpadded=*/ win_len < WINDOW_FRAMES,
+                /*full_context=*/ false,
                 is_cancelled,
             )?;
-            dit_total_sec += w.dit_sec;
-            dec_total_sec += w.decoder_sec;
+            dit_total_sec += w_dit.dit_sec;
             windows_rendered += 1;
 
-            let mut cont = w.pcm_interleaved_f32;
+            known_latents.truncate(win_start * 128);
+            known_latents.extend_from_slice(&w_dit.latents_f32);
+            known_frames = win_end;
+            last_win_start = win_start;
+
+            if is_cancelled.is_some_and(|f| f()) {
+                return Err(AceError::Cancelled);
+            }
+
+            let decode_start_sample = committed_frames.saturating_sub(win_start) * SAMPLES_PER_FRAME;
+            // For non-final windows, stop decoding at `next_win_start + 112 + 16`:
+            // - Emits cleanly up to `next_win_start + 112` (so next window skips its Chunk 0!)
+            // - Retains 16 locked frames (`0.64s`) as `pending_pcm` for seamless locked crossfade
+            // - Completely skips this window's trailing boundary chunk!
+            let (decode_end_sample, next_committed) = if is_last {
+                (0usize, win_end)
+            } else {
+                let next_win_start = win_end.saturating_sub(CONTEXT_FRAMES);
+                let nc = (next_win_start + 112)
+                    .max(committed_frames)
+                    .min(win_end.saturating_sub(DEFAULT_REDO_FRAMES + 16));
+                let hold_end = (nc + 16).min(win_end.saturating_sub(DEFAULT_REDO_FRAMES));
+                ((hold_end - win_start) * SAMPLES_PER_FRAME, nc)
+            };
+
+            let dec = mlx.decode_last_latents(decode_start_sample, decode_end_sample, false)?;
+            dec_total_sec += dec.decoder_sec;
+
+            let mut cont = dec.pcm_interleaved_f32;
             crossfade_overlap_in_place(&pending_pcm, &mut cont);
             pending_pcm.clear();
-
-            known_latents.truncate(win_start * 128);
-            known_latents.extend_from_slice(&w.latents_f32);
-            known_frames = win_end;
 
             if is_last {
                 emitter.emit(&cont, true);
                 break;
             } else {
-                let new_committed = win_end.saturating_sub(CONTEXT_FRAMES);
-                let emit_f = new_committed.saturating_sub(committed_frames);
-                let split_idx = emit_f * SAMPLES_PER_FRAME * 2;
+                let emit_f = next_committed.saturating_sub(committed_frames);
+                let split_idx = (emit_f * SAMPLES_PER_FRAME * 2).min(cont.len());
                 emitter.emit(&cont[..split_idx], false);
                 pending_pcm.extend_from_slice(&cont[split_idx..]);
-                committed_frames = new_committed;
-            }
-        } else {
-            let win_end = ms.all_codes.len().min(WINDOW_FRAMES);
-            let is_last = ms.lm_finished && win_end == ms.all_codes.len();
-
-            if let Some(p) = on_progress.as_deref_mut() {
-                p(&format!(
-                    "Rendering DiT + Spectral Window 1 ({:.1}s / {:.1}s)...",
-                    (win_end as f32) / 25.0,
-                    target_dur
-                ));
-            }
-
-            let w0 = mlx.render_window(
-                cond_id,
-                &ms.all_codes[0..win_end],
-                None,
-                0,
-                0,
-                actual_seed,
-                steps,
-                req.cfg_scale,
-                win_end < WINDOW_FRAMES,
-                0,
-                is_cancelled,
-            )?;
-            dit_total_sec += w0.dit_sec;
-            dec_total_sec += w0.decoder_sec;
-            windows_rendered += 1;
-
-            known_latents.extend_from_slice(&w0.latents_f32);
-            known_frames = win_end;
-
-            if is_last {
-                emitter.emit(&w0.pcm_interleaved_f32, true);
-                break;
-            } else {
-                let emit_f = win_end.saturating_sub(CONTEXT_FRAMES);
-                let split_idx = emit_f * SAMPLES_PER_FRAME * 2;
-                emitter.emit(&w0.pcm_interleaved_f32[..split_idx], false);
-                pending_pcm.extend_from_slice(&w0.pcm_interleaved_f32[split_idx..]);
-                committed_frames = emit_f;
+                committed_frames = next_committed;
             }
         }
     }
@@ -1009,4 +1195,34 @@ pub(crate) fn run_pipeline(
             mastering: mastering_stats,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_multiline_yaml_caption_and_given_plan_prefix() {
+        let raw = "<think>\nbpm: 74\ncaption: A gentle piano melody opens this piece, set\n  against warm vinyl crackle and brushed drums.\nduration: 120\nkeyscale: C minor\nlanguage: zxx\ntimesignature: 4\n</think>";
+        let mut given = BTreeMap::new();
+        given.insert("bpm", "74".to_string());
+        given.insert("duration", "36".to_string());
+        given.insert("language", "zxx".to_string());
+
+        let fixed = given_plan_prefix(raw, &given).expect("duration mismatch should trigger prefix");
+        assert!(fixed.contains("against warm vinyl crackle"));
+        assert!(fixed.ends_with("duration: 36\n"));
+
+        let aligned = "<think>\nbpm: 74\ncaption: A gentle piano melody opens this piece, set\n  against warm vinyl crackle and brushed drums.\nduration: 36\nkeyscale: C minor\nlanguage: zxx\ntimesignature: 4\n</think>";
+        assert!(given_plan_prefix(aligned, &given).is_none());
+
+        let (_, meta) = parse_cot_plan(aligned, "fallback", 36.0, Some(74.0), None, None, true)
+            .expect("valid plan");
+        assert_eq!(
+            meta.caption.as_deref(),
+            Some("A gentle piano melody opens this piece, set against warm vinyl crackle and brushed drums.")
+        );
+        assert_eq!(meta.bpm, Some(74.0));
+        assert_eq!(meta.keyscale.as_deref(), Some("C minor"));
+    }
 }

@@ -11,8 +11,8 @@ pub mod stages;
 pub mod tokenizer;
 
 pub use ffi::{
-    peak_mlx_memory_mib, probe_hardware, AceError, AceResult, EngineConfig, HardwareProfile,
-    LmStageStats,
+    peak_mlx_memory_mib, probe_hardware, AceError, AceResult, DitSampler, EngineConfig,
+    HardwareProfile, LmStageStats,
 };
 pub use mastering::{
     apply_tail_micro_fade, master_stereo_48k_in_place, measure_integrated_lufs_48k,

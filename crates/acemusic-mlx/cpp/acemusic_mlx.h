@@ -15,6 +15,12 @@ enum AceLmStage : int32_t {
     ACE_LM_STAGE_MUSIC = 2,
 };
 
+enum AceDitSampler : int32_t {
+    ACE_DIT_SAMPLER_MIDPOINT = 0, // Official ACE-Music-V1-Flash default (16 steps = 32 NFE)
+    ACE_DIT_SAMPLER_AB3      = 1, // Variable-step 3rd-order Adams-Bashforth (15 steps = 16 NFE)
+    ACE_DIT_SAMPLER_EULER    = 2, // Reference Euler (50 steps = 50 NFE)
+};
+
 typedef struct {
     char device_name[128];
     char architecture[64];
@@ -150,6 +156,46 @@ int32_t acemusic_mlx_render_window(
     float** out_pcm_interleaved_f32,
     size_t* out_pcm_frames,
     double* out_dit_sec,
+    double* out_decoder_sec,
+    char* err_buf,
+    size_t err_buf_len);
+
+// Run DiT Flow-Matching and retain the generated latents GPU-resident in `handle` for zero-copy decoding.
+// - `sampler`: AceDitSampler (0=midpoint [default], 1=ab3, 2=euler)
+// - `full_context`: 1 for official non-streaming whole-song DiT (arbitrary frame length, even-padded with mask_id=0);
+//                   0 for streaming window (1 <= num_frames <= 768).
+int32_t acemusic_mlx_dit_generate_window(
+    AceMusicMlxHandle* handle,
+    int32_t condition_id,
+    const int32_t* music_codes,
+    size_t num_frames,
+    const float* ref_latents,
+    size_t overlap_frames,
+    size_t redo_frames,
+    uint64_t seed,
+    int32_t sampler,
+    int32_t steps,
+    float cfg_scale,
+    int32_t dynamic_unpadded,
+    int32_t full_context,
+    AceCancelCallback cancel_cb,
+    void* cancel_user_data,
+    float** out_latents_f32,
+    double* out_dit_sec,
+    char* err_buf,
+    size_t err_buf_len);
+
+// Decode a sample range [decode_start_sample .. decode_end_sample) from the last GPU-resident DiT latents.
+// - `decode_end_sample`: 0 means decode through the end of the latent window.
+// - `first_piece_only`: 1 decodes ONLY the single first 128-frame chunk covering `decode_start_sample`
+//   (for immediate <200ms first-audio emission while keeping exact zero-margin quality!).
+int32_t acemusic_mlx_decode_last_latents(
+    AceMusicMlxHandle* handle,
+    size_t decode_start_sample,
+    size_t decode_end_sample,
+    int32_t first_piece_only,
+    float** out_pcm_interleaved_f32,
+    size_t* out_pcm_frames,
     double* out_decoder_sec,
     char* err_buf,
     size_t err_buf_len);

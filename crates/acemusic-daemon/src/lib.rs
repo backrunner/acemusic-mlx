@@ -1,6 +1,6 @@
 use acemusic_mlx::{
     default_models_root, ensure_flash_weights, probe_hardware, resolve_flash_dir,
-    write_wav_24bit_atomic, AceError, AceMusicEngine, EngineConfig, GenerationRequest,
+    write_wav_24bit_atomic, AceError, AceMusicEngine, DitSampler, EngineConfig, GenerationRequest,
     DEFAULT_TARGET_LUFS,
 };
 use serde_json::{json, Value};
@@ -220,7 +220,16 @@ impl DaemonManager {
             .and_then(Value::as_i64)
             .filter(|&s| s >= 0)
             .map(|s| s as u64);
-        let steps = args.get("steps").and_then(Value::as_u64).unwrap_or(15) as u32;
+        let dit_sampler = args
+            .get("sampler")
+            .and_then(Value::as_str)
+            .and_then(DitSampler::from_name)
+            .unwrap_or(DitSampler::Midpoint);
+        let steps = args
+            .get("steps")
+            .and_then(Value::as_u64)
+            .map(|s| s as u32)
+            .unwrap_or_else(|| dit_sampler.default_steps());
         let streaming = args
             .get("streaming")
             .and_then(Value::as_bool)
@@ -249,6 +258,7 @@ impl DaemonManager {
                 .and_then(Value::as_str)
                 .map(str::to_string),
             seed,
+            dit_sampler,
             steps,
             cfg_scale: 1.0,
             use_abc_planning: args
@@ -440,6 +450,17 @@ impl DaemonManager {
             .filter(|&s| s >= 0)
             .map(|s| s as u64);
 
+        let dit_sampler = args
+            .get("sampler")
+            .and_then(Value::as_str)
+            .and_then(DitSampler::from_name)
+            .unwrap_or(DitSampler::Midpoint);
+        let steps = args
+            .get("steps")
+            .and_then(Value::as_u64)
+            .map(|s| s as u32)
+            .unwrap_or_else(|| dit_sampler.default_steps());
+
         let req = GenerationRequest {
             prompt: prompt.clone(),
             lyrics: args
@@ -460,7 +481,8 @@ impl DaemonManager {
             time_signature: time_sig,
             keyscale: None,
             seed,
-            steps: args.get("steps").and_then(Value::as_u64).unwrap_or(15) as u32,
+            dit_sampler,
+            steps,
             cfg_scale: 1.0,
             use_abc_planning: false,
             streaming_first_chunk: false,
@@ -731,6 +753,13 @@ pub fn run_cli_with_args(args: &[String]) {
             );
             let streaming = has_switch(rest, "--streaming");
             let instrumental = !has_switch(rest, "--with-vocals");
+            let dit_sampler = parse_flag(rest, "--sampler")
+                .as_deref()
+                .and_then(DitSampler::from_name)
+                .unwrap_or(DitSampler::Midpoint);
+            let steps = parse_flag(rest, "--steps")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or_else(|| dit_sampler.default_steps());
 
             let engine = AceMusicEngine::new(models_dir.as_deref(), EngineConfig::default())
                 .expect("Failed to initialize AceMusicEngine");
@@ -740,6 +769,8 @@ pub fn run_cli_with_args(args: &[String]) {
                 duration_seconds: duration,
                 bpm,
                 seed,
+                dit_sampler,
+                steps,
                 streaming_first_chunk: streaming,
                 ..Default::default()
             };
@@ -772,11 +803,23 @@ pub fn run_cli_with_args(args: &[String]) {
             );
         }
         "benchmark" => {
+            let dit_sampler = parse_flag(rest, "--sampler")
+                .as_deref()
+                .and_then(DitSampler::from_name)
+                .unwrap_or(DitSampler::Midpoint);
+            let steps = parse_flag(rest, "--steps")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or_else(|| dit_sampler.default_steps());
+            let fast_plan = has_switch(rest, "--fast-plan");
+
             let engine = AceMusicEngine::new(models_dir.as_deref(), EngineConfig::default())
                 .expect("Failed to initialize AceMusicEngine");
 
             // Warm-up Metal shader JIT compilation
-            eprintln!("[bench] Warming up custom Metal shaders & MLX graph cache...");
+            eprintln!(
+                "[bench] Warming up custom Metal shaders & MLX graph cache ({:?} {} steps)...",
+                dit_sampler, steps
+            );
             let warmup_req = GenerationRequest {
                 prompt: "mellow ambient lofi Rhodes piano loop, soft brushed drums, instrumental"
                     .into(),
@@ -784,6 +827,8 @@ pub fn run_cli_with_args(args: &[String]) {
                 duration_seconds: 8.0,
                 bpm: Some(72.0),
                 seed: Some(42),
+                dit_sampler,
+                steps,
                 streaming_first_chunk: true,
                 ..Default::default()
             };
@@ -791,21 +836,23 @@ pub fn run_cli_with_args(args: &[String]) {
                 .generate(&warmup_req)
                 .expect("Warm-up generation failed");
 
-            // 1. Oxitone-comparable 12.0s Batch Song Benchmark
-            eprintln!("[bench] Running 12.0s 48 kHz Stereo Batch Benchmark...");
+            // 1. Official Full-Context 12.0s Batch Song Benchmark
+            eprintln!("[bench] Running 12.0s 48 kHz Stereo Full-Context Batch Benchmark...");
             let batch_req = GenerationRequest {
                 prompt: "warm nostalgic study lofi chillhop, felt upright piano, dusty vinyl rimshot beat, deep sub bass, instrumental, no vocals".into(),
                 instrumental: true,
                 duration_seconds: 12.0,
                 bpm: Some(74.0),
                 seed: Some(20261213),
+                dit_sampler,
+                steps,
                 streaming_first_chunk: false,
                 ..Default::default()
             };
             let batch_out = engine.generate(&batch_req).expect("Batch benchmark failed");
 
-            // 2. EndlessLo Cold-Start `<1s` Streaming First-Window Benchmark (24.0s song)
-            eprintln!("[bench] Running 24.0s EndlessLo Fast-Start Streaming Benchmark...");
+            // 2. Official Lossless 24.0s Streaming Benchmark (256f Window 0 + instant 4.48s first_piece!)
+            eprintln!("[bench] Running 24.0s Official Lossless Streaming Benchmark...");
             let stream_req = GenerationRequest {
                 prompt: "rainy midnight jazzhop lofi, warm hollow-body jazz guitar 9th chords, soft brushed snare, mellow bass, instrumental, no vocals".into(),
                 instrumental: true,
@@ -813,8 +860,10 @@ pub fn run_cli_with_args(args: &[String]) {
                 bpm: Some(70.0),
                 keyscale: Some("D minor".into()),
                 seed: Some(20261214),
+                dit_sampler,
+                steps,
                 streaming_first_chunk: true,
-                fast_plan: true,
+                fast_plan,
                 ..Default::default()
             };
             let mut stream_chunks = Vec::new();
@@ -832,6 +881,9 @@ pub fn run_cli_with_args(args: &[String]) {
 
             let summary = json!({
                 "hardware": engine.hardware(),
+                "sampler": dit_sampler,
+                "steps": steps,
+                "fast_plan": fast_plan,
                 "batch_12s": batch_out.metrics,
                 "streaming_24s": {
                     "metrics": stream_out.metrics,

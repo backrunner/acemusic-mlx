@@ -141,6 +141,7 @@ struct AceMusicMlxHandle {
     std::unique_ptr<acemusic::AceLoopedLmEngine> lm;
     std::unique_ptr<acemusic::AceDitEngine> dit;
     std::unique_ptr<acemusic::AceSpectralDecoder> decoder;
+    std::optional<mx::array> last_latents;
 
     void ensure_lm() {
         if (!lm) {
@@ -151,12 +152,12 @@ struct AceMusicMlxHandle {
     }
 
     void ensure_audio_models() {
-        int bits = (cfg.weight_bits == 8) ? 8 : 4;
+        bool m4 = (cfg.use_custom_metal != 0) && (hw.has_metal4_tensor_ops != 0);
         if (!dit) {
-            dit = std::make_unique<acemusic::AceDitEngine>(flash_dir / "dit", bits);
+            // Lossless BF16 text encoders: resident when RAM allows, on-demand BF16 on low-RAM Macs
+            dit = std::make_unique<acemusic::AceDitEngine>(flash_dir / "dit", !keep_resident, m4);
         }
         if (!decoder) {
-            bool m4 = (cfg.use_custom_metal != 0) && (hw.has_metal4_tensor_ops != 0);
             decoder = std::make_unique<acemusic::AceSpectralDecoder>(flash_dir / "decoder", m4);
         }
     }
@@ -229,6 +230,7 @@ void acemusic_mlx_destroy(AceMusicMlxHandle* handle) {
     if (!handle) return;
     {
         std::lock_guard<std::mutex> lock(handle->mu);
+        handle->last_latents.reset();
         handle->lm.reset();
         handle->dit.reset();
         handle->decoder.reset();
@@ -247,6 +249,7 @@ void acemusic_mlx_unload_lm(AceMusicMlxHandle* handle) {
 void acemusic_mlx_unload_all(AceMusicMlxHandle* handle) {
     if (!handle) return;
     std::lock_guard<std::mutex> lock(handle->mu);
+    handle->last_latents.reset();
     handle->lm.reset();
     handle->dit.reset();
     handle->decoder.reset();
@@ -400,19 +403,22 @@ int32_t acemusic_mlx_render_window(
             static_cast<int>(overlap_frames),
             static_cast<int>(redo_frames),
             seed,
+            ACE_DIT_SAMPLER_MIDPOINT,
             steps,
             cfg_scale,
             dynamic_unpadded != 0,
+            /*full_context=*/false,
             cancel_cb,
             cancel_user_data);
         double dit_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dit0).count();
+        handle->last_latents = latents;
 
         if (cancel_cb && cancel_cb(cancel_user_data) != 0) {
             throw std::runtime_error("Generation cancelled before Spectral Audio Decoder");
         }
 
         auto t_dec0 = std::chrono::steady_clock::now();
-        mx::array pcm = handle->decoder->decode(latents, decode_start_sample);
+        mx::array pcm = handle->decoder->decode(latents, decode_start_sample, 0, false);
         double dec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
 
         size_t lat_elems = latents.size();
@@ -438,6 +444,117 @@ int32_t acemusic_mlx_render_window(
         if (out_dit_sec) *out_dit_sec = dit_s;
         if (out_decoder_sec) *out_decoder_sec = dec_s;
 
+        return 0;
+    } catch (const std::exception& e) {
+        write_err(err_buf, err_buf_len, e.what());
+        return -1;
+    }
+}
+
+int32_t acemusic_mlx_dit_generate_window(
+    AceMusicMlxHandle* handle,
+    int32_t condition_id,
+    const int32_t* music_codes,
+    size_t num_frames,
+    const float* ref_latents,
+    size_t overlap_frames,
+    size_t redo_frames,
+    uint64_t seed,
+    int32_t sampler,
+    int32_t steps,
+    float cfg_scale,
+    int32_t dynamic_unpadded,
+    int32_t full_context,
+    AceCancelCallback cancel_cb,
+    void* cancel_user_data,
+    float** out_latents_f32,
+    double* out_dit_sec,
+    char* err_buf,
+    size_t err_buf_len) {
+    if (!handle || !music_codes || !out_latents_f32) {
+        write_err(err_buf, err_buf_len, "Null pointer in acemusic_mlx_dit_generate_window");
+        return -1;
+    }
+    try {
+        apply_worker_qos();
+        std::lock_guard<std::mutex> lock(handle->mu);
+        handle->ensure_audio_models();
+
+        auto t_dit0 = std::chrono::steady_clock::now();
+        mx::array latents = handle->dit->generate_window(
+            condition_id,
+            music_codes,
+            static_cast<int>(num_frames),
+            ref_latents,
+            static_cast<int>(overlap_frames),
+            static_cast<int>(redo_frames),
+            seed,
+            sampler,
+            steps,
+            cfg_scale,
+            dynamic_unpadded != 0,
+            full_context != 0,
+            cancel_cb,
+            cancel_user_data);
+        double dit_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dit0).count();
+        handle->last_latents = latents;
+
+        size_t lat_elems = latents.size();
+        float* lat_buf = static_cast<float*>(std::malloc(lat_elems * sizeof(float)));
+        if (!lat_buf) throw std::bad_alloc();
+        std::memcpy(lat_buf, latents.data<float>(), lat_elems * sizeof(float));
+
+        *out_latents_f32 = lat_buf;
+        if (out_dit_sec) *out_dit_sec = dit_s;
+        return 0;
+    } catch (const std::exception& e) {
+        write_err(err_buf, err_buf_len, e.what());
+        return -1;
+    }
+}
+
+int32_t acemusic_mlx_decode_last_latents(
+    AceMusicMlxHandle* handle,
+    size_t decode_start_sample,
+    size_t decode_end_sample,
+    int32_t first_piece_only,
+    float** out_pcm_interleaved_f32,
+    size_t* out_pcm_frames,
+    double* out_decoder_sec,
+    char* err_buf,
+    size_t err_buf_len) {
+    if (!handle || !out_pcm_interleaved_f32 || !out_pcm_frames) {
+        write_err(err_buf, err_buf_len, "Null pointer in acemusic_mlx_decode_last_latents");
+        return -1;
+    }
+    try {
+        apply_worker_qos();
+        std::lock_guard<std::mutex> lock(handle->mu);
+        handle->ensure_audio_models();
+        if (!handle->last_latents.has_value()) {
+            throw std::runtime_error("No cached DiT latents available for decoding");
+        }
+
+        auto t_dec0 = std::chrono::steady_clock::now();
+        mx::array pcm = handle->decoder->decode(
+            *handle->last_latents,
+            decode_start_sample,
+            decode_end_sample,
+            first_piece_only != 0);
+        double dec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
+
+        size_t pcm_frames = static_cast<size_t>(pcm.shape(0));
+        size_t pcm_elems = pcm_frames * 2;
+        float* pcm_buf = nullptr;
+        if (pcm_elems > 0) {
+            pcm_buf = static_cast<float*>(std::malloc(pcm_elems * sizeof(float)));
+            if (!pcm_buf) throw std::bad_alloc();
+            std::memcpy(pcm_buf, pcm.data<float>(), pcm_elems * sizeof(float));
+        }
+
+        *out_pcm_interleaved_f32 = pcm_buf;
+        *out_pcm_frames = pcm_frames;
+        if (out_decoder_sec) *out_decoder_sec = dec_s;
         return 0;
     } catch (const std::exception& e) {
         write_err(err_buf, err_buf_len, e.what());
