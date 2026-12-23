@@ -916,7 +916,8 @@ public:
         : loop_depth_(std::clamp(loop_depth, 1, 3)) {
         zero_conv_state_ = mx::zeros({1, 3, 6144}, mx::bfloat16);
         zero_ssm_state_ = mx::zeros({1, 16, 128, 128}, mx::float32);
-        mx::eval(std::vector<mx::array>{zero_conv_state_, zero_ssm_state_});
+        zero_int_1d_ = mx::zeros({1}, mx::int32);
+        mx::eval(std::vector<mx::array>{zero_conv_state_, zero_ssm_state_, zero_int_1d_});
         load_music_vocab_tables();
         load_target_lm(flash_dir / "lm", weight_bits);
         fs::path drafter_dir = flash_dir / "drafter";
@@ -1027,6 +1028,11 @@ public:
         bool hit_stop = false;
         int32_t hit_stop_id = -1;
 
+        float stage_fmeta_vals[3] = {1.0f / temp, top_p, penalty};
+        mx::array stage_fmeta_arr(stage_fmeta_vals, {3}, mx::float32);
+        mx::array verify_u_dummy = mx::zeros({1 + cap}, mx::float32);
+        mx::eval(std::vector<mx::array>{stage_fmeta_arr, verify_u_dummy});
+
         while (static_cast<int>(emitted.size()) < max_new) {
             if (cancel_cb && cancel_cb(cancel_user_data) != 0) {
                 throw std::runtime_error("Generation cancelled");
@@ -1116,22 +1122,29 @@ public:
                     !drafter_->markov_w1.quantized;
                 const int is_music_flag = (stage == ACE_LM_STAGE_MUSIC) ? 1 : 0;
 
+                const bool do_pen = (penalty != 1.0f && window > 0);
+                const int hist_take = do_pen ? std::min(window, static_cast<int>(stage_history_.size())) : 0;
+                // Upload stage_history_ window ONCE per round (reused across all cap draft steps + target verify!)
+                mx::array hist_arr = (do_pen && hist_take > 0)
+                    ? mx::array(stage_history_.data() + (stage_history_.size() - hist_take), {hist_take}, mx::int32)
+                    : zero_int_1d_;
+
                 mx::array prev_target(&pending_token_, {1}, mx::int32);
                 for (int i = 0; i < cap; ++i) {
                     mx::array u_i = mx::slice(u_draft, {i}, {i + 1});
-                    std::optional<mx::array> so_far = (penalty != 1.0f && window > 0 && !draft_choices_vec.empty())
-                        ? std::make_optional(
-                              draft_choices_vec.size() == 1
-                                  ? draft_choices_vec[0]
-                                  : mx::concatenate(draft_choices_vec, 0))
-                        : std::nullopt;
+                    mx::array draft_so_far = (do_pen && !draft_choices_vec.empty())
+                        ? (draft_choices_vec.size() == 1
+                              ? draft_choices_vec[0]
+                              : mx::concatenate(draft_choices_vec, 0))
+                        : zero_int_1d_;
+                    int drafted_cnt = do_pen ? i : 0;
 
                     if (use_fused_mq8) {
-                        auto [q_ids_i, q_probs_i, choice_i, target_i] = metal_ops::fused_markov_q8_topk_sample(
+                        auto [q_ids_i, q_probs_i, choice_i, target_i] = metal_ops::fused_markov_q8_topk_sample_device(
                             base_logits, i, prev_target, drafter_->markov_w1.weight,
                             draft_markov_w2.weight, *draft_markov_w2.scales, *draft_markov_w2.biases,
-                            stage_history_, so_far, i,
-                            1.0f / temp, top_k, top_p, penalty, window, is_music_flag, u_i);
+                            hist_arr, hist_take, draft_so_far, drafted_cnt,
+                            1.0f / temp, top_k, top_p, penalty, window, is_music_flag, u_i, stage_fmeta_arr);
                         q_ids_vec.push_back(std::move(q_ids_i));
                         q_probs_vec.push_back(std::move(q_probs_i));
                         draft_choices_vec.push_back(std::move(choice_i));
@@ -1141,9 +1154,9 @@ public:
                         mx::array row_base = mx::slice(base_logits, {i, 0}, {i + 1, V_stage}); // [1, V_stage]
                         mx::array m_hidden = drafter_->markov_w1.lookup(prev_target);          // [1, 256]
                         mx::array m_bias = mx::squeeze(draft_markov_w2.forward(m_hidden), 0);  // [V_stage]
-                        auto [q_ids_i, q_probs_i, choice_i] = metal_ops::fused_sparse_topk_sample(
-                            row_base, m_bias, stage_history_, so_far, i,
-                            1.0f / temp, top_k, top_p, penalty, window, i, u_i);
+                        auto [q_ids_i, q_probs_i, choice_i] = metal_ops::fused_sparse_topk_sample_device(
+                            row_base, m_bias, hist_arr, hist_take, draft_so_far, drafted_cnt,
+                            1.0f / temp, top_k, top_p, penalty, window, i, u_i, stage_fmeta_arr);
                         mx::array target_i = stage_indices_to_target_ids_gpu(stage, choice_i);
                         q_ids_vec.push_back(std::move(q_ids_i));
                         q_probs_vec.push_back(std::move(q_probs_i));
@@ -1160,14 +1173,17 @@ public:
 
                 mx::array pending_arr(&pending_token_, {1}, mx::int32);
                 mx::array verify_ids = mx::reshape(mx::concatenate({pending_arr, draft_targets}, 0), {1, 1 + cap});
+                // Kick off previous-round commit_verify + drafter + markov_q8_topk on GPU immediately
+                // while CPU builds the 32-layer target_verify graph!
+                mx::async_eval(std::vector<mx::array>{verify_ids, q_ids, q_probs});
                 auto [v_logits_opt, vt] = forward_target(verify_ids, /*speculative_verify=*/true, stage);
                 v_taps = std::move(vt);
                 mx::array v_logits = mx::squeeze(*v_logits_opt, 0); // [1 + cap, V_stage]
 
-                mx::array u_dummy = mx::zeros({1 + cap}, mx::float32);
-                auto [p_ids, p_probs, _unused_ch] = metal_ops::fused_sparse_topk_sample(
-                    v_logits, std::nullopt, stage_history_, draft_choices, cap,
-                    1.0f / temp, top_k, top_p, penalty, window, 0, u_dummy);
+                auto [p_ids, p_probs, _unused_ch] = metal_ops::fused_sparse_topk_sample_device(
+                    v_logits, std::nullopt, hist_arr, hist_take,
+                    do_pen ? draft_choices : zero_int_1d_, do_pen ? cap : 0,
+                    1.0f / temp, top_k, top_p, penalty, window, 0, verify_u_dummy, stage_fmeta_arr);
                 (void)_unused_ch;
 
                 mx::array u_acc = mx::random::uniform({cap}, mx::float32, rng.next());
@@ -1225,6 +1241,7 @@ public:
 
                 mx::array pending_arr(&pending_token_, {1}, mx::int32);
                 mx::array verify_ids = mx::reshape(mx::concatenate({pending_arr, draft_targets}, 0), {1, 1 + cap});
+                mx::async_eval(std::vector<mx::array>{verify_ids, q_probs});
                 auto [v_logits_opt, vt] = forward_target(verify_ids, /*speculative_verify=*/true, stage);
                 v_taps = std::move(vt);
                 mx::array v_logits = mx::squeeze(*v_logits_opt, 0);
@@ -1346,6 +1363,7 @@ private:
     int loop_depth_ = 2;
     mx::array zero_conv_state_{0.0f};
     mx::array zero_ssm_state_{0.0f};
+    mx::array zero_int_1d_{0};
     QuantizedEmbedding embed_tokens_;
     mx::array final_norm_{0.0f};
     std::vector<LmPhysicalLayer> phys_layers_; // 24 layers
@@ -1712,6 +1730,7 @@ private:
                     const auto& off = in[3];   // [1] int32
                     mx::array off_s = mx::reshape(off, {});
                     mx::array norm_in = metal_ops::fused_rms_norm_lm_2048(h, dm->layers[0].input_layernorm);
+                    (void)off_s;
 
                     for (int l = 0; l < 5; ++l) {
                         const auto& lyr = dm->layers[l];
@@ -1804,10 +1823,11 @@ private:
                 new_vs.reserve(n_fa);
 
                 std::vector<mx::array> gdn_stashes;
-                gdn_stashes.reserve(n_gdn * 7);
+                gdn_stashes.reserve(n_gdn * 6);
 
                 std::optional<mx::array> loop_write;
                 mx::array norm_in = metal_ops::fused_rms_norm_lm_2048(h, self->phys_layers_[0].input_layernorm);
+                (void)off_s;
                 int gdn_idx = 0;
                 int fa_idx = 0;
 
@@ -1846,15 +1866,16 @@ private:
                         attn_out = lm_compiled::qmm_affine_2d(
                             gated, gdn.out_proj.weight, *gdn.out_proj.scales, *gdn.out_proj.biases, bits);
 
-                        for (int j = 0; j < 6; ++j) gdn_stashes.push_back(std::move(prep[j]));
+                        // Skip prep[1] (`verify_q`), which is never needed by `commit_verify_all` (-24 outputs/round!)
+                        gdn_stashes.push_back(std::move(prep[0]));
+                        for (int j = 2; j < 6; ++j) gdn_stashes.push_back(std::move(prep[j]));
                         gdn_stashes.push_back(std::move(ssm_out));
                     } else {
                         const auto& fa = *lyr.self_attn;
                         int bits = fa.qkv_proj.bits;
-                        auto qkv = mx::split(
-                            lm_compiled::qmm_affine_2d(
-                                norm_in, fa.qkv_proj.weight, *fa.qkv_proj.scales, *fa.qkv_proj.biases, bits),
-                            mx::Shape{4096, 4608}, -1);
+                        auto qkv_raw = lm_compiled::qmm_affine_2d(
+                            norm_in, fa.qkv_proj.weight, *fa.qkv_proj.scales, *fa.qkv_proj.biases, bits);
+                        auto qkv = mx::split(qkv_raw, mx::Shape{4096, 4608}, -1);
                         auto qg = mx::split(mx::reshape(qkv[0], {1, S, 8, 512}), 2, -1);
                         auto q = mx::fast::rope(
                             mx::transpose(lm_compiled::rms_fp32_inline(qg[0], fa.q_norm), {0, 2, 1, 3}),
@@ -1863,9 +1884,8 @@ private:
                             mx::transpose(lm_compiled::rms_fp32_inline(mx::reshape(qkv[1], {1, S, 2, 256}), fa.k_norm), {0, 2, 1, 3}),
                             64, false, 1e7f, 1.0f, off_s);
                         auto v_t = mx::transpose(mx::reshape(qkv[2], {1, S, 2, 256}), {0, 2, 1, 3});
-                        auto gate_2d = mx::reshape(qg[1], {S, 2048});
-                        auto gated_attn = metal_ops::fused_gqa_sdpa_d256_gated_compiled(
-                            q, k_ctx, v_ctx, k, v_t, gate_2d, off, fa_idx++);
+                        auto gated_attn = metal_ops::fused_gqa_sdpa_d256_gated_qkv_compiled(
+                            q, k_ctx, v_ctx, k, v_t, qkv_raw, off, fa_idx++);
                         new_ks.push_back(std::move(k));
                         new_vs.push_back(std::move(v_t));
                         attn_out = lm_compiled::qmm_affine_2d(
@@ -2064,14 +2084,13 @@ private:
             int g = 0;
             for (auto& c : logical_caches_) {
                 if (!c.is_linear) continue;
-                int base = 4 + g * 7;
+                int base = 4 + g * 6;
                 c.verify_conv_input = std::move(outs[base]);
-                c.verify_q = std::move(outs[base + 1]);
-                c.verify_k = std::move(outs[base + 2]);
-                c.verify_v = std::move(outs[base + 3]);
-                c.verify_g = std::move(outs[base + 4]);
-                c.verify_beta = std::move(outs[base + 5]);
-                c.verify_full_ssm = std::move(outs[base + 6]);
+                c.verify_k = std::move(outs[base + 1]);
+                c.verify_v = std::move(outs[base + 2]);
+                c.verify_g = std::move(outs[base + 3]);
+                c.verify_beta = std::move(outs[base + 4]);
+                c.verify_full_ssm = std::move(outs[base + 5]);
                 c.verify_width = S;
                 g++;
             }

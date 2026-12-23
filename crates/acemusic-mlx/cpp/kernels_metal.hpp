@@ -502,19 +502,21 @@ inline mx::array fused_penalize_rows_device(
 // 2b. Zero-JIT 2-Stage Multi-TG Parallel Sparse Top-K (<=256) + Bloom-Filtered Window Penalty + Exact Top-P + Sample
 // Stage 1 fans out across G=16..64 threadgroups per row (1 coalesced DRAM pass, register-cached radix).
 // Stage 2 merges G*K candidates in 1 threadgroup per row with exact ascending-ID tie-breaking & bitonic sort.
-inline std::tuple<mx::array, mx::array, mx::array> fused_sparse_topk_sample(
+inline std::tuple<mx::array, mx::array, mx::array> fused_sparse_topk_sample_device(
     const mx::array& logits_2d,
     const std::optional<mx::array>& add_bias_1d,
-    const std::vector<int32_t>& history_stage_indices,
-    const std::optional<mx::array>& draft_stage_arr,
-    int draft_avail,
+    const mx::array& hist_tokens_arr,
+    int hist_take,
+    const mx::array& draft_tokens_arr,
+    int drafted,
     float inv_temp,
     int top_k,
     float top_p,
     float penalty,
     int window,
     int first_offset,
-    const mx::array& u_rand_1d) {
+    const mx::array& u_rand_1d,
+    const std::optional<mx::array>& pre_fmeta = std::nullopt) {
     static const std::string header = simd_header() + R"(
 inline uint ace_float_to_ord(float x) {
     if (metal::isnan(x)) return 0u;
@@ -576,7 +578,8 @@ inline float ace_apply_pen_bloom(
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (win_n > 0) {
                     for (int p = int(tid); p < win_n && p < 128; p += 256) {
-                        int tok = tokens[start_pos + p];
+                        const int idx = start_pos + p;
+                        int tok = (idx < hist_len) ? hist_tokens[idx] : draft_tokens[idx - hist_len];
                         tg_win[p] = tok;
                         uint h = uint(tok) & 4095u;
                         atomic_fetch_or_explicit(&bloom[h >> 5], 1u << (h & 31u), memory_order_relaxed);
@@ -763,10 +766,10 @@ inline float ace_apply_pen_bloom(
                 pos += load_expr.size();
             }
             std::vector<std::string> in_names = with_bias
-                ? std::vector<std::string>{"logits_in", "add_bias", "tokens", "meta", "fmeta"}
-                : std::vector<std::string>{"logits_in", "tokens", "meta", "fmeta"};
+                ? std::vector<std::string>{"logits_in", "add_bias", "hist_tokens", "draft_tokens", "meta", "fmeta"}
+                : std::vector<std::string>{"logits_in", "hist_tokens", "draft_tokens", "meta", "fmeta"};
             return mx::fast::metal_kernel(
-                with_bias ? "ace_topk_s1_bias" : "ace_topk_s1_nb",
+                with_bias ? "ace_topk_s1_bias_2b" : "ace_topk_s1_nb_2b",
                 in_names,
                 {"part_ids", "part_vals"},
                 body,
@@ -1016,38 +1019,22 @@ inline float ace_apply_pen_bloom(
     else if (vocab > 65536 && top_k <= 64) G = 64;
     else G = std::clamp(4096 / std::max(1, top_k), 1, 64);
 
-    int drafted = std::max(0, std::min(first_offset + rows - 1, draft_avail));
     bool do_pen = (penalty != 1.0f && window > 0);
-    int hist_take = do_pen ? std::min(window, static_cast<int>(history_stage_indices.size())) : 0;
-
-    std::vector<mx::array> parts;
-    if (do_pen && hist_take > 0) {
-        parts.emplace_back(
-            history_stage_indices.data() + (history_stage_indices.size() - hist_take),
-            mx::Shape{hist_take},
-            mx::int32);
-    }
-    if (do_pen && draft_stage_arr.has_value() && drafted > 0) {
-        parts.push_back(mx::astype(mx::slice(*draft_stage_arr, {0}, {drafted}), mx::int32));
-    }
-    int32_t dummy_tok = 0;
-    mx::array tokens_arr = parts.empty()
-        ? mx::array(&dummy_tok, {1}, mx::int32)
-        : ((parts.size() == 1) ? mx::contiguous(parts[0]) : mx::contiguous(mx::concatenate(parts, 0)));
-    int token_len = parts.empty() ? 0 : tokens_arr.shape(0);
+    int token_len = do_pen ? (hist_take + drafted) : 0;
     int has_pen_flag = (do_pen && token_len > 0) ? 1 : 0;
 
     int32_t meta_vals[9] = {rows, vocab, top_k, hist_take, first_offset, window, token_len, has_pen_flag, G};
     float fmeta_vals[3] = {inv_temp, top_p, penalty};
     mx::array meta_arr(meta_vals, {9}, mx::int32);
-    mx::array fmeta_arr(fmeta_vals, {3}, mx::float32);
+    mx::array fmeta_arr = pre_fmeta.has_value() ? *pre_fmeta : mx::array(fmeta_vals, {3}, mx::float32);
 
     int is_bf16 = (logits_2d.dtype() == mx::bfloat16) ? 1 : 0;
     bool has_bias = add_bias_1d.has_value();
     auto fn1 = get_stage1(has_bias);
+    auto lg_c = logits_2d.flags().row_contiguous ? logits_2d : mx::contiguous(logits_2d);
     std::vector<mx::array> in1 = has_bias
-        ? std::vector<mx::array>{mx::contiguous(logits_2d), mx::contiguous(*add_bias_1d), tokens_arr, meta_arr, fmeta_arr}
-        : std::vector<mx::array>{mx::contiguous(logits_2d), tokens_arr, meta_arr, fmeta_arr};
+        ? std::vector<mx::array>{lg_c, add_bias_1d->flags().row_contiguous ? *add_bias_1d : mx::contiguous(*add_bias_1d), hist_tokens_arr, draft_tokens_arr, meta_arr, fmeta_arr}
+        : std::vector<mx::array>{lg_c, hist_tokens_arr, draft_tokens_arr, meta_arr, fmeta_arr};
 
     auto s1 = fn1(
         in1,
@@ -1060,8 +1047,9 @@ inline float ace_apply_pen_bloom(
         false,
         mx::Device::gpu);
 
+    auto u_c = u_rand_1d.flags().row_contiguous ? u_rand_1d : mx::contiguous(u_rand_1d);
     auto s2 = k_stage2(
-        {s1[0], s1[1], mx::contiguous(u_rand_1d), meta_arr, fmeta_arr},
+        {s1[0], s1[1], u_c, meta_arr, fmeta_arr},
         {{rows, top_k}, {rows, top_k}, {rows}},
         {mx::int32, mx::float32, mx::int32},
         {rows * 256, 1, 1},
@@ -1071,6 +1059,37 @@ inline float ace_apply_pen_bloom(
         false,
         mx::Device::gpu);
     return {s2[0], s2[1], s2[2]};
+}
+
+inline std::tuple<mx::array, mx::array, mx::array> fused_sparse_topk_sample(
+    const mx::array& logits_2d,
+    const std::optional<mx::array>& add_bias_1d,
+    const std::vector<int32_t>& history_stage_indices,
+    const std::optional<mx::array>& draft_stage_arr,
+    int draft_avail,
+    float inv_temp,
+    int top_k,
+    float top_p,
+    float penalty,
+    int window,
+    int first_offset,
+    const mx::array& u_rand_1d,
+    const std::optional<mx::array>& pre_fmeta = std::nullopt) {
+    int rows = logits_2d.shape(0);
+    int drafted = std::max(0, std::min(first_offset + rows - 1, draft_avail));
+    bool do_pen = (penalty != 1.0f && window > 0);
+    int hist_take = do_pen ? std::min(window, static_cast<int>(history_stage_indices.size())) : 0;
+    int32_t dummy_tok = 0;
+    mx::array hist_arr = (do_pen && hist_take > 0)
+        ? mx::array(history_stage_indices.data() + (history_stage_indices.size() - hist_take), {hist_take}, mx::int32)
+        : mx::array(&dummy_tok, {1}, mx::int32);
+    mx::array draft_arr = (do_pen && draft_stage_arr.has_value() && drafted > 0)
+        ? ((*draft_stage_arr).dtype() == mx::int32 ? *draft_stage_arr : mx::astype(*draft_stage_arr, mx::int32))
+        : mx::array(&dummy_tok, {1}, mx::int32);
+    int eff_drafted = (do_pen && draft_stage_arr.has_value()) ? drafted : 0;
+    return fused_sparse_topk_sample_device(
+        logits_2d, add_bias_1d, hist_arr, hist_take, draft_arr, eff_drafted,
+        inv_temp, top_k, top_p, penalty, window, first_offset, u_rand_1d);
 }
 
 // 2c. Zero-JIT Sparse Leviathan/Chen Speculative Acceptance + Exact Residual Replacement Sampling
@@ -1084,15 +1103,15 @@ inline std::pair<mx::array, mx::array> fused_sparse_spec_accept(
     const mx::array& u_accept,
     const mx::array& u_repl) {
     static auto kernel = mx::fast::metal_kernel(
-        "ace_sparse_spec_accept",
-        {"p_ids", "p_probs", "q_ids", "q_probs", "draft_choices", "u_accept", "u_repl", "meta"},
+        "ace_sparse_spec_accept_nmeta",
+        {"p_ids", "p_probs", "q_ids", "q_probs", "draft_choices", "u_accept", "u_repl"},
         {"out_n_acc", "out_repl_choice"},
         R"(
             const uint tid = thread_index_in_threadgroup;
             const uint sg_id = simdgroup_index_in_threadgroup;
             const uint lane = thread_index_in_simdgroup;
-            const int cap = meta[0];
-            const int K = meta[1];
+            const int cap = draft_choices_shape[0];
+            const int K = p_ids_shape[1];
 
             threadgroup int tg_n_acc;
             if (tid == 0) {
@@ -1183,12 +1202,8 @@ inline std::pair<mx::array, mx::array> fused_sparse_spec_accept(
         true,
         false);
 
-    int cap = draft_choices.shape(0);
-    int K = p_ids.shape(1);
-    int32_t meta_vals[2] = {cap, K};
-    mx::array meta_arr(meta_vals, {2}, mx::int32);
     auto outs = kernel(
-        {p_ids, p_probs, q_ids, q_probs, draft_choices, u_accept, u_repl, meta_arr},
+        {p_ids, p_probs, q_ids, q_probs, draft_choices, u_accept, u_repl},
         {{1}, {1}},
         {mx::int32, mx::int32},
         {256, 1, 1},
@@ -1203,7 +1218,7 @@ inline std::pair<mx::array, mx::array> fused_sparse_spec_accept(
 // 2d. Zero-JIT Fused Markov-W1 Lookup + Affine-Q8 Markov-W2 Dot + Base Logits Add + Bloom Penalty + 2-Stage Sparse Top-K!
 // Collapses 6-7 serial dependent launches per speculative draft token (take + qmm + add + pen + s1 + s2 + target_map)
 // into ONLY 2 launches (s1_markov_q8 + s2_merge_target) with ZERO intermediate [V] DRAM allocation!
-inline std::tuple<mx::array, mx::array, mx::array, mx::array> fused_markov_q8_topk_sample(
+inline std::tuple<mx::array, mx::array, mx::array, mx::array> fused_markov_q8_topk_sample_device(
     const mx::array& base_logits_2d,   // [cap, V] BF16
     int row_idx,
     const mx::array& prev_target_1d,   // [1] int32
@@ -1211,16 +1226,18 @@ inline std::tuple<mx::array, mx::array, mx::array, mx::array> fused_markov_q8_to
     const mx::array& mw2_w,            // [V, 64] uint32 (affine Q8, group_size=64)
     const mx::array& mw2_s,            // [V, 4] BF16
     const mx::array& mw2_b,            // [V, 4] BF16
-    const std::vector<int32_t>& history_stage_indices,
-    const std::optional<mx::array>& draft_stage_arr,
-    int draft_avail,
+    const mx::array& hist_tokens_arr,  // [hist_take] int32 (uploaded once per round!)
+    int hist_take,
+    const mx::array& draft_tokens_arr, // [>= drafted] int32 (zero concat with hist!)
+    int drafted,
     float inv_temp,
     int top_k,
     float top_p,
     float penalty,
     int window,
     int stage_is_music,
-    const mx::array& u_rand_1d) {
+    const mx::array& u_rand_1d,
+    const std::optional<mx::array>& pre_fmeta = std::nullopt) {
     static const std::string header = simd_header() + R"(
 inline uint ace_mq_float_to_ord(float x) {
     if (metal::isnan(x)) return 0u;
@@ -1249,8 +1266,8 @@ inline float ace_mq_apply_pen_bloom(
 )";
 
     static auto k_s1 = mx::fast::metal_kernel(
-        "ace_markov_q8_topk_s1",
-        {"base_logits", "prev_target", "markov_w1", "mw2_w", "mw2_s", "mw2_b", "tokens", "meta", "fmeta"},
+        "ace_markov_q8_topk_s1_2b",
+        {"base_logits", "prev_target", "markov_w1", "mw2_w", "mw2_s", "mw2_b", "hist_tokens", "draft_tokens", "meta", "fmeta"},
         {"part_ids", "part_vals"},
         R"(
             const uint g_id = threadgroup_position_in_grid.x;
@@ -1284,7 +1301,8 @@ inline float ace_mq_apply_pen_bloom(
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (win_n > 0) {
                 for (int p = int(tid); p < win_n && p < 128; p += 256) {
-                    int tok = tokens[start_pos + p];
+                    const int idx = start_pos + p;
+                    int tok = (idx < hist_len) ? hist_tokens[idx] : draft_tokens[idx - hist_len];
                     tg_win[p] = tok;
                     uint h = uint(tok) & 4095u;
                     atomic_fetch_or_explicit(&bloom[h >> 5], 1u << (h & 31u), memory_order_relaxed);
@@ -1733,34 +1751,17 @@ inline float ace_mq_apply_pen_bloom(
     int target_g = (vocab <= 65536) ? 65 : 140;
     int G = std::clamp(target_g, min_g, max_g);
 
-    int drafted = std::max(0, std::min(row_idx, draft_avail));
     bool do_pen = (penalty != 1.0f && window > 0);
-    int hist_take = do_pen ? std::min(window, static_cast<int>(history_stage_indices.size())) : 0;
-
-    std::vector<mx::array> parts;
-    if (do_pen && hist_take > 0) {
-        parts.emplace_back(
-            history_stage_indices.data() + (history_stage_indices.size() - hist_take),
-            mx::Shape{hist_take},
-            mx::int32);
-    }
-    if (do_pen && draft_stage_arr.has_value() && drafted > 0) {
-        parts.push_back(mx::astype(mx::slice(*draft_stage_arr, {0}, {drafted}), mx::int32));
-    }
-    int32_t dummy_tok = 0;
-    mx::array tokens_arr = parts.empty()
-        ? mx::array(&dummy_tok, {1}, mx::int32)
-        : ((parts.size() == 1) ? mx::contiguous(parts[0]) : mx::contiguous(mx::concatenate(parts, 0)));
-    int token_len = parts.empty() ? 0 : tokens_arr.shape(0);
+    int token_len = do_pen ? (hist_take + drafted) : 0;
     int has_pen_flag = (do_pen && token_len > 0) ? 1 : 0;
 
     int32_t meta_vals[9] = {row_idx, vocab, top_k, hist_take, window, token_len, has_pen_flag, G, stage_is_music};
     float fmeta_vals[3] = {inv_temp, top_p, penalty};
     mx::array meta_arr(meta_vals, {9}, mx::int32);
-    mx::array fmeta_arr(fmeta_vals, {3}, mx::float32);
+    mx::array fmeta_arr = pre_fmeta.has_value() ? *pre_fmeta : mx::array(fmeta_vals, {3}, mx::float32);
 
     auto s1 = k_s1(
-        {base_logits_2d, prev_target_1d, markov_w1, mw2_w, mw2_s, mw2_b, tokens_arr, meta_arr, fmeta_arr},
+        {base_logits_2d, prev_target_1d, markov_w1, mw2_w, mw2_s, mw2_b, hist_tokens_arr, draft_tokens_arr, meta_arr, fmeta_arr},
         {{G * top_k}, {G * top_k}},
         {mx::int32, mx::float32},
         {G * 256, 1, 1},
@@ -1784,8 +1785,8 @@ inline float ace_mq_apply_pen_bloom(
 }
 
 // 2e. Zero-JIT 4-Layer Batched State-Only GDN Commit-Verify Advance (`commit_verify` for `keep < verify_width`)!
-// Advances 4 GDN layers' FP32 `[1, 16, 128, 128]` ssm_state in ONE Metal launch (25 buffers <= 31 Metal limit),
-// zero `mx::slice` ops, zero unused `y` output buffer, bit-exact FP32 recurrence!
+// Advances 4 GDN layers' FP32 `[1, 16, 128, 128]` ssm_state in ONE Metal launch (24 buffers <= 31 Metal limit),
+// templated on `KEEP` (`1..8` unrolled, ZERO `meta_arr` host->GPU allocation, bit-exact FP32 recurrence)!
 inline std::vector<mx::array> fused_gdn_state_advance_4x(
     const mx::array& k0, const mx::array& v0, const mx::array& g0, const mx::array& b0, const mx::array& s0,
     const mx::array& k1, const mx::array& v1, const mx::array& g1, const mx::array& b1, const mx::array& s1,
@@ -1793,13 +1794,12 @@ inline std::vector<mx::array> fused_gdn_state_advance_4x(
     const mx::array& k3, const mx::array& v3, const mx::array& g3, const mx::array& b3, const mx::array& s3,
     int keep) {
     static auto kernel = mx::fast::metal_kernel(
-        "ace_gdn_state_advance_4x",
+        "ace_gdn_state_advance_4x_tk",
         {
             "k0", "v0", "g0", "b0", "s0",
             "k1", "v1", "g1", "b1", "s1",
             "k2", "v2", "g2", "b2", "s2",
-            "k3", "v3", "g3", "b3", "s3",
-            "meta"
+            "k3", "v3", "g3", "b3", "s3"
         },
         {"o0", "o1", "o2", "o3"},
         R"(
@@ -1810,7 +1810,6 @@ inline std::vector<mx::array> fused_gdn_state_advance_4x(
             const uint lyr = global_sg >> 11;       // 0..3
             const uint h = (global_sg >> 7) & 15u;  // 0..15
             const uint vr = global_sg & 127u;       // 0..127
-            const int keep = meta[0];
 
             const device T* kp = (lyr == 0u) ? k0 : ((lyr == 1u) ? k1 : ((lyr == 2u) ? k2 : k3));
             const device T* vp = (lyr == 0u) ? v0 : ((lyr == 1u) ? v1 : ((lyr == 2u) ? v2 : v3));
@@ -1822,7 +1821,8 @@ inline std::vector<mx::array> fused_gdn_state_advance_4x(
             const size_t st_row_off = (size_t(h) * 128u + size_t(vr)) * 128u;
             float4 s = reinterpret_cast<const device float4*>(sinp + st_row_off)[lane];
 
-            for (int t = 0; t < keep; ++t) {
+            #pragma clang loop unroll(full)
+            for (int t = 0; t < KEEP; ++t) {
                 const size_t th_off = size_t(t) * 16u + size_t(h);
                 const size_t kv_off = th_off * 128u;
                 vec<T, 4> k_raw = reinterpret_cast<const device vec<T, 4>*>(kp + kv_off)[lane];
@@ -1842,8 +1842,6 @@ inline std::vector<mx::array> fused_gdn_state_advance_4x(
         true,
         false);
 
-    int32_t meta_vals[1] = {keep};
-    mx::array meta_arr(meta_vals, {1}, mx::int32);
     auto c = [](const mx::array& a) -> mx::array { return a.flags().row_contiguous ? a : mx::contiguous(a); };
     mx::Shape st_shape = {1, 16, 128, 128};
     return kernel(
@@ -1851,14 +1849,13 @@ inline std::vector<mx::array> fused_gdn_state_advance_4x(
             c(k0), c(v0), c(g0), c(b0), c(s0),
             c(k1), c(v1), c(g1), c(b1), c(s1),
             c(k2), c(v2), c(g2), c(b2), c(s2),
-            c(k3), c(v3), c(g3), c(b3), c(s3),
-            meta_arr
+            c(k3), c(v3), c(g3), c(b3), c(s3)
         },
         {st_shape, st_shape, st_shape, st_shape},
         {mx::float32, mx::float32, mx::float32, mx::float32},
         {2048 * 128, 1, 1},
         {128, 1, 1},
-        {{"T", k0.dtype()}},
+        {{"T", k0.dtype()}, {"KEEP", keep}},
         std::nullopt,
         false,
         mx::Device::gpu);
@@ -2551,44 +2548,43 @@ inline mx::array fused_split_swiglu(const mx::array& gu_2d) {
 }
 
 // 3d. Zero-JIT Fused DiT 16-KV Refiner Cross-Attention + ResidualAdd + OffsetRMSNorm!
-// Replaces 13 separate ops per Refiner layer (slice + transpose + sdpa + transpose + reshape + f32*scale +
-// mask + concat + add + offset_rmsnorm) with ONE register-resident L1-cached Metal kernel!
+// Supports B_cfg = 1 or 2 (`x_2d` has shape `[B_cfg * L_per, 2048]`) for batched Classifier-Free Guidance!
 inline std::pair<mx::array, mx::array> fused_dit_refiner_add_rmsnorm(
-    const mx::array& x_2d,      // [L, 2048] BF16
-    const mx::array& upd_2d,    // [L, 2048] BF16
-    const mx::array& query,     // GDN: [1, L, 16, 128] BF16 | FullAttn: [1, 8, L, 256] BF16
+    const mx::array& x_2d,      // [B_cfg * L_per, 2048] BF16
+    const mx::array& upd_2d,    // [B_cfg * L_per, 2048] BF16
+    const mx::array& query,     // GDN: [B_cfg, L_per, 16, 128] BF16 | FullAttn: [B_cfg, 8, L_per, 256] BF16
     const mx::array& rf_key,    // [1, H, 16, D] BF16
     const mx::array& rf_value,  // [1, H, 16, D] BF16
     const mx::array& post_ln,   // [2048] BF16
     float rf_scale,
     int audio_start,
     int valid_end,
-    bool is_linear) {
+    bool is_linear,
+    int b_cfg = 1) {
     static auto kernel = mx::fast::metal_kernel(
         "ace_dit_refiner_add_rmsnorm",
         {"x", "upd", "query", "rf_key", "rf_value", "post_ln", "meta", "fmeta"},
         {"h_out", "norm_out"},
         R"(
             const uint row = threadgroup_position_in_grid.x;
-            const uint tid = thread_index_in_threadgroup;       // 0..255
             const uint sg_id = simdgroup_index_in_threadgroup;  // 0..7
             const uint lane = thread_index_in_simdgroup;        // 0..31
 
-            const int L = meta[0];
+            const int L_per = meta[0];
             const int audio_start = meta[1];
             const int valid_end = meta[2];
-            if (int(row) >= L) return;
+            const int total_rows = x_shape[0];
+            if (int(row) >= total_rows) return;
 
+            const int b = (B_CFG == 1) ? 0 : (int(row) >= L_per ? 1 : 0);
+            const int local_row = (B_CFG == 1) ? int(row) : (int(row) - b * L_per);
             const float ref_scale = fmeta[0];
-            const bool do_ref = (int(row) >= audio_start && int(row) < valid_end);
+            const bool do_ref = (local_row >= audio_start && local_row < valid_end);
             const size_t row_base = size_t(row) * 2048u;
 
-            // Each of the 8 simdgroups covers 256 consecutive output channels:
-            //   IS_LINEAR == 1 (H=16, D=128): sg_id covers 2 heads h = sg_id*2 + {0, 1}, each D=128 (lane*4)
-            //   IS_LINEAR == 0 (H=8,  D=256): sg_id covers 1 head  h = sg_id, D=256 (lane*4 and 128+lane*4)
             float4 h_f[2];
-            const uint col_v0 = sg_id * 64u + lane;       // vec4 index for first 128 cols of this SG
-            const uint col_v1 = sg_id * 64u + 32u + lane; // vec4 index for second 128 cols of this SG
+            const uint col_v0 = sg_id * 64u + lane;
+            const uint col_v1 = sg_id * 64u + 32u + lane;
 
             const device vec<T, 4>* x4 = reinterpret_cast<const device vec<T, 4>*>(x + row_base);
             const device vec<T, 4>* u4 = reinterpret_cast<const device vec<T, 4>*>(upd + row_base);
@@ -2602,7 +2598,6 @@ inline std::pair<mx::array, mx::array> fused_dit_refiner_add_rmsnorm(
 
             if (do_ref) {
                 if (IS_LINEAR != 0) {
-                    // Two heads of D=128 per simdgroup
                     constexpr float inv_sqrt_d = 0.08838834764831845f; // 128^-0.5
                     #pragma clang loop unroll(full)
                     for (int sub = 0; sub < 2; ++sub) {
@@ -2650,10 +2645,9 @@ inline std::pair<mx::array, mx::array> fused_dit_refiner_add_rmsnorm(
                         if (sub == 0) d0 = sd; else d1 = sd;
                     }
                 } else {
-                    // One head of D=256 per simdgroup (`query` is [1, 8, L, 256])
                     constexpr float inv_sqrt_d = 0.0625f; // 256^-0.5
                     const uint h = sg_id;
-                    const size_t q_off = (size_t(h) * size_t(L) + size_t(row)) * 256u;
+                    const size_t q_off = ((size_t(b) * 8u + size_t(h)) * size_t(L_per) + size_t(local_row)) * 256u;
                     const device vec<T, 4>* q4 = reinterpret_cast<const device vec<T, 4>*>(query + q_off);
                     vec<T, 4> vq0 = q4[lane];
                     vec<T, 4> vq1 = q4[32u + lane];
@@ -2756,18 +2750,19 @@ inline std::pair<mx::array, mx::array> fused_dit_refiner_add_rmsnorm(
         true,
         false);
 
-    int L = x_2d.shape(0);
-    int32_t meta_vals[3] = {L, audio_start, valid_end};
+    int total_rows = x_2d.shape(0);
+    int L_per = total_rows / std::max(1, b_cfg);
+    int32_t meta_vals[3] = {L_per, audio_start, valid_end};
     float fmeta_vals[1] = {rf_scale};
     mx::array meta_arr(meta_vals, {3}, mx::int32);
     mx::array fmeta_arr(fmeta_vals, {1}, mx::float32);
     auto outs = kernel(
         {x_2d, upd_2d, query, rf_key, rf_value, post_ln, meta_arr, fmeta_arr},
-        {{L, 2048}, {L, 2048}},
+        {{total_rows, 2048}, {total_rows, 2048}},
         {x_2d.dtype(), x_2d.dtype()},
-        {L * 256, 1, 1},
+        {total_rows * 256, 1, 1},
         {256, 1, 1},
-        {{"T", x_2d.dtype()}, {"IS_LINEAR", is_linear ? 1 : 0}},
+        {{"T", x_2d.dtype()}, {"IS_LINEAR", is_linear ? 1 : 0}, {"B_CFG", std::max(1, b_cfg)}},
         std::nullopt,
         false,
         mx::Device::gpu);
@@ -2775,15 +2770,16 @@ inline std::pair<mx::array, mx::array> fused_dit_refiner_add_rmsnorm(
 }
 
 // 4. Zero-JIT Vectorized Fused DiT/TextTower Depthwise Conv1d(k=4) + SiLU + Q/K L2 Norm + G/Beta Prep + Optional Reverse & Refiner Query!
-// Replaces 10 separate ops and 6 full-tensor copies in ONE single Metal kernel, preparing exact inputs for MLX `gated_delta_update`!
+// Keeps exact FP32 `q, k, v, g, beta` for lossless 35+ dB SNR in MLX's chunked `gated_delta_update` (B_cfg = 1 or 2, zero GPU integer divisions!).
 inline std::vector<mx::array> fused_dit_conv4_gdn_prep(
-    const mx::array& qkvzba_2d, // [S, 8224] BF16: [q(2048), k(2048), v(2048), z(2048), b(16), a(16)]
+    const mx::array& qkvzba_2d, // [B_cfg * S_per, 8224] BF16
     const mx::array& conv_w,    // [4, 6144] BF16 (tap-major coalesced)
     const mx::array& a_log,     // [16] BF16
     const mx::array& dt_bias,   // [16] BF16
     bool reverse_dir,
     int valid_end,
-    bool need_refiner) {
+    bool need_refiner,
+    int b_cfg = 1) {
     auto get_kernel = [](bool with_ref) -> mx::fast::CustomKernelFunction {
         auto make_src = [](bool write_ref) {
             std::string ref_line = write_ref
@@ -2795,12 +2791,15 @@ inline std::vector<mx::array> fused_dit_conv4_gdn_prep(
                 const int S = meta[0];
                 const int valid_end = meta[1];
                 const int rev = meta[2];
-                if (pair_id >= uint(S * 16)) return;
+                if (pair_id >= uint(B_CFG * S * 16)) return;
 
-                const int t = int(pair_id / 16u);
-                const int h = int(pair_id % 16u);
+                const int bt = int(pair_id >> 4);
+                const int h = int(pair_id & 15u);
+                const int b = (B_CFG == 1) ? 0 : (bt >= S ? 1 : 0);
+                const int t = (B_CFG == 1) ? bt : (bt - b * S);
                 const int dst_t = (rev != 0 && t < valid_end) ? (valid_end - 1 - t) : t;
                 const bool in_valid = (t < valid_end);
+                const size_t b_row_base = size_t(b) * size_t(S);
 
                 const uint ch_q4 = uint(h) * 32u + lane;
                 const uint ch_k4 = 512u + ch_q4;
@@ -2814,8 +2813,8 @@ inline std::vector<mx::array> fused_dit_conv4_gdn_prep(
                     for (int k = 0; k < 4; ++k) {
                         int st = t - (3 - k);
                         if (st >= 0) {
-                            const size_t row_off = size_t(st) * 2056u; // 8224 / 4
-                            const size_t w_off = size_t(k) * 1536u;    // 6144 / 4
+                            const size_t row_off = (b_row_base + size_t(st)) * 2056u;
+                            const size_t w_off = size_t(k) * 1536u;
                             vec<T, 4> xq = qkv4[row_off + ch_q4], wq = cw4[w_off + ch_q4];
                             vec<T, 4> xk = qkv4[row_off + ch_k4], wk = cw4[w_off + ch_k4];
                             vec<T, 4> xv = qkv4[row_off + ch_v4], wv = cw4[w_off + ch_v4];
@@ -2832,7 +2831,7 @@ inline std::vector<mx::array> fused_dit_conv4_gdn_prep(
                     for (int k = 0; k < 4; ++k) {
                         int st = t + k;
                         if (st < valid_end) {
-                            const size_t row_off = size_t(st) * 2056u;
+                            const size_t row_off = (b_row_base + size_t(st)) * 2056u;
                             const size_t w_off = size_t(3 - k) * 1536u;
                             vec<T, 4> xq = qkv4[row_off + ch_q4], wq = cw4[w_off + ch_q4];
                             vec<T, 4> xk = qkv4[row_off + ch_k4], wk = cw4[w_off + ch_k4];
@@ -2865,21 +2864,21 @@ inline std::vector<mx::array> fused_dit_conv4_gdn_prep(
                 const float q_inv = metal::rsqrt(simd_sum(q_sq) + 1e-6f) * 0.08838834764831845f;
                 const float k_inv = metal::rsqrt(simd_sum(k_sq) + 1e-6f);
 
-                const size_t dst_base = (size_t(dst_t) * 16u + size_t(h)) * 128u;
-                const size_t fwd_base = (size_t(t) * 16u + size_t(h)) * 128u;
+                const size_t dst_base = ((b_row_base + size_t(dst_t)) * 16u + size_t(h)) * 128u;
+                const size_t fwd_base = (size_t(bt) * 16u + size_t(h)) * 128u;
                 reinterpret_cast<device float4*>(q_out + dst_base)[lane] = qv * q_inv;
                 reinterpret_cast<device float4*>(k_out + dst_base)[lane] = kv * k_inv;
                 reinterpret_cast<device float4*>(v_out + dst_base)[lane] = vv;
                 __REF_STORE__
 
                 if (lane == 0) {
-                    const size_t row_off = size_t(t) * 8224u;
+                    const size_t row_off = size_t(bt) * 8224u;
                     const float bv = float(qkvzba[row_off + 8192u + size_t(h)]);
                     const float av_g = float(qkvzba[row_off + 8208u + size_t(h)]) + float(dt_bias[h]);
                     const float sp = (av_g > 20.0f) ? av_g : metal::log(1.0f + metal::exp(av_g));
                     const float g_val = metal::exp(-metal::exp(float(a_log[h])) * sp);
                     const float b_val = 1.0f / (1.0f + metal::exp(-bv));
-                    const size_t gb_dst = size_t(dst_t) * 16u + size_t(h);
+                    const size_t gb_dst = (b_row_base + size_t(dst_t)) * 16u + size_t(h);
                     g_out[gb_dst] = g_val;
                     beta_out[gb_dst] = b_val;
                 }
@@ -2889,7 +2888,7 @@ inline std::vector<mx::array> fused_dit_conv4_gdn_prep(
             return body;
         };
         static auto k_noref = mx::fast::metal_kernel(
-            "ace_dit_conv4_gdn_prep_nr_v4",
+            "ace_dit_conv4_gdn_prep_nr_v6",
             {"qkvzba", "conv_w", "a_log", "dt_bias", "meta"},
             {"q_out", "k_out", "v_out", "g_out", "beta_out"},
             make_src(false),
@@ -2897,7 +2896,7 @@ inline std::vector<mx::array> fused_dit_conv4_gdn_prep(
             true,
             false);
         static auto k_ref = mx::fast::metal_kernel(
-            "ace_dit_conv4_gdn_prep_ref_v4",
+            "ace_dit_conv4_gdn_prep_ref_v6",
             {"qkvzba", "conv_w", "a_log", "dt_bias", "meta"},
             {"q_out", "k_out", "v_out", "g_out", "beta_out", "q_ref"},
             make_src(true),
@@ -2907,18 +2906,19 @@ inline std::vector<mx::array> fused_dit_conv4_gdn_prep(
         return with_ref ? k_ref : k_noref;
     };
 
-    int S = qkvzba_2d.shape(0);
+    int B = std::max(1, b_cfg);
+    int S = qkvzba_2d.shape(0) / B;
     int v_end = (valid_end > 0 && valid_end <= S) ? valid_end : S;
     int32_t meta_vals[3] = {S, v_end, reverse_dir ? 1 : 0};
     mx::array meta_arr(meta_vals, {3}, mx::int32);
-    int num_tgs = (S * 16 + 3) / 4;
+    int num_tgs = (B * S * 16 + 3) / 4;
 
     std::vector<mx::Shape> out_shapes = {
-        {1, S, 16, 128}, {1, S, 16, 128}, {1, S, 16, 128}, {1, S, 16}, {1, S, 16}};
+        {B, S, 16, 128}, {B, S, 16, 128}, {B, S, 16, 128}, {B, S, 16}, {B, S, 16}};
     std::vector<mx::Dtype> out_dtypes = {
         mx::float32, mx::float32, mx::float32, mx::float32, mx::float32};
     if (need_refiner) {
-        out_shapes.push_back({1, S, 16, 128});
+        out_shapes.push_back({B, S, 16, 128});
         out_dtypes.push_back(qkvzba_2d.dtype());
     }
 
@@ -2929,22 +2929,23 @@ inline std::vector<mx::array> fused_dit_conv4_gdn_prep(
         out_dtypes,
         {num_tgs * 128, 1, 1},
         {128, 1, 1},
-        {{"T", qkvzba_2d.dtype()}},
+        {{"T", qkvzba_2d.dtype()}, {"B_CFG", B}},
         std::nullopt,
         false,
         mx::Device::gpu);
 }
 
-// 4b. Zero-JIT Vectorized Fused Gated RMSNorm * SiLU reading `z` directly from `qkvzba` + on-the-fly un-reverse!
+// 4b. Zero-JIT Vectorized Fused Gated RMSNorm * SiLU reading FP16/FP32 `gdu_out` from `gated_delta_update` + on-the-fly un-reverse!
 inline mx::array fused_gated_rmsnorm_silu_strided(
-    const mx::array& out_fp32,  // [1, S, 16, 128] FP32 (from gated_delta_update)
+    const mx::array& gdu_out,   // [B_cfg, S_per, 16, 128] FP16 or FP32
     const mx::array& weight,    // [128] BF16
-    const mx::array& qkvzba_2d, // [S, 8224] BF16 (z sits at cols 6144..8191)
+    const mx::array& qkvzba_2d, // [B_cfg * S_per, 8224] BF16
     bool reverse_dir,
-    int valid_end) {
+    int valid_end,
+    int b_cfg = 1) {
     static auto kernel = mx::fast::metal_kernel(
-        "ace_fused_gated_rmsnorm_silu_strided_v4",
-        {"out_fp32", "weight", "qkvzba", "meta"},
+        "ace_fused_gated_rmsnorm_silu_strided_v6",
+        {"gdu_out", "weight", "qkvzba", "meta"},
         {"y"},
         R"(
             const uint vec_id = threadgroup_position_in_grid.x * 4 + simdgroup_index_in_threadgroup;
@@ -2952,17 +2953,19 @@ inline mx::array fused_gated_rmsnorm_silu_strided(
             const int S = meta[0];
             const int valid_end = meta[1];
             const int rev = meta[2];
-            if (vec_id >= uint(S * 16)) return;
+            if (vec_id >= uint(B_CFG * S * 16)) return;
 
-            const int t = int(vec_id / 16u);
-            const int h = int(vec_id % 16u);
+            const int bt = int(vec_id >> 4);
+            const int h = int(vec_id & 15u);
+            const int b = (B_CFG == 1) ? 0 : (bt >= S ? 1 : 0);
+            const int t = (B_CFG == 1) ? bt : (bt - b * S);
             const int src_t = (rev != 0 && t < valid_end) ? (valid_end - 1 - t) : t;
-            const size_t src_base = (size_t(src_t) * 16u + size_t(h)) * 128u;
-            const size_t z_base = size_t(t) * 8224u + 6144u + size_t(h) * 128u;
-            const size_t out_base = size_t(t) * 2048u + size_t(h) * 128u;
+            const size_t src_base = ((size_t(b) * size_t(S) + size_t(src_t)) * 16u + size_t(h)) * 128u;
+            const size_t z_base = size_t(bt) * 8224u + 6144u + size_t(h) * 128u;
+            const size_t out_base = size_t(bt) * 2048u + size_t(h) * 128u;
 
-            float4 raw = reinterpret_cast<const device float4*>(out_fp32 + src_base)[lane];
-            float4 vals = float4(float(T(raw.x)), float(T(raw.y)), float(T(raw.z)), float(T(raw.w)));
+            vec<TG, 4> raw = reinterpret_cast<const device vec<TG, 4>*>(gdu_out + src_base)[lane];
+            float4 vals = float4(float(T(float(raw[0]))), float(T(float(raw[1]))), float(T(float(raw[2]))), float(T(float(raw[3]))));
             float sq_sum = metal::fma(vals.x, vals.x, metal::fma(vals.y, vals.y, metal::fma(vals.z, vals.z, vals.w * vals.w)));
             const float inv_rms = metal::rsqrt(simd_sum(sq_sum) / 128.0f + 1.0e-6f);
 
@@ -2980,47 +2983,49 @@ inline mx::array fused_gated_rmsnorm_silu_strided(
         true,
         false);
 
-    int S = qkvzba_2d.shape(0);
+    int B = std::max(1, b_cfg);
+    int S = qkvzba_2d.shape(0) / B;
     int v_end = (valid_end > 0 && valid_end <= S) ? valid_end : S;
     int32_t meta_vals[3] = {S, v_end, reverse_dir ? 1 : 0};
     mx::array meta_arr(meta_vals, {3}, mx::int32);
-    int num_tgs = (S * 16 + 3) / 4;
+    int num_tgs = (B * S * 16 + 3) / 4;
     auto outs = kernel(
-        {out_fp32, weight, qkvzba_2d, meta_arr},
-        {{S, 2048}},
+        {gdu_out, weight, qkvzba_2d, meta_arr},
+        {{B * S, 2048}},
         {qkvzba_2d.dtype()},
         {num_tgs * 128, 1, 1},
         {128, 1, 1},
-        {{"T", qkvzba_2d.dtype()}},
+        {{"T", qkvzba_2d.dtype()}, {"TG", gdu_out.dtype()}, {"B_CFG", B}},
         std::nullopt,
         false,
         mx::Device::gpu);
     return outs[0];
 }
 
-// 4c. Zero-JIT Fused Full-Attention QKV Split + OffsetRMSNorm + RoPE(64, base=1e7) + Transpose (`[L, 5120] -> q, k, v`)
-// Eliminates BOTH mx::fast::rope launches AND skips writing `gate_out` (read directly from `qkv` in post-SDPA)!
+// 4c. Zero-JIT Fused Full-Attention QKV Split + OffsetRMSNorm + RoPE(64, base=1e7) + Transpose (`[B_cfg * L, 5120] -> q, k, v`)
 inline std::tuple<mx::array, mx::array, mx::array> fused_full_attn_qkv_prep_rope(
-    const mx::array& qkv_2d,  // [L, 5120] BF16: [q+gate(4096 = 8x512), k(512 = 2x256), v(512 = 2x256)]
+    const mx::array& qkv_2d,  // [B_cfg * L, 5120] BF16
     const mx::array& q_norm,  // [256] BF16 (OffsetRMSNorm)
-    const mx::array& k_norm)  // [256] BF16 (OffsetRMSNorm)
+    const mx::array& k_norm,  // [256] BF16 (OffsetRMSNorm)
+    int b_cfg = 1)
 {
     static auto kernel = mx::fast::metal_kernel(
-        "ace_full_attn_qkv_prep_rope64",
+        "ace_full_attn_qkv_prep_rope64_v2",
         {"qkv", "q_norm", "k_norm"},
         {"q_out", "k_out", "v_out"},
         R"(
             const uint unit = threadgroup_position_in_grid.x * 4 + simdgroup_index_in_threadgroup;
             const uint lane = thread_index_in_simdgroup;
-            const uint L = uint(qkv_shape[0]);
-            if (unit >= L * 10u) return;
+            const uint B = uint(B_CFG);
+            const uint L = (B_CFG == 1) ? uint(qkv_shape[0]) : (uint(qkv_shape[0]) >> 1);
+            if (unit >= B * L * 10u) return;
 
-            const uint t = unit / 10u;
+            const uint bt = unit / 10u;
+            const uint b = (B_CFG == 1) ? 0u : (bt >= L ? 1u : 0u);
+            const uint t = (B_CFG == 1) ? bt : (bt - b * L);
             const uint kind = unit % 10u; // 0..7 => Q head h=kind; 8..9 => K+V head h=kind-8
-            const size_t row_off = size_t(t) * 5120u;
+            const size_t row_off = size_t(bt) * 5120u;
 
-            // Exact RoPE(dims=64, traditional=false, base=1e7, offset=0) for pair (lane, lane+32)!
-            // exp2(-log2(1e7) * lane / 32.0) = 1e7^(-2*lane/64)
             const float inv_freq = metal::exp2(-23.253496664211536f * (float(lane) * 0.03125f));
             const float angle = float(t) * inv_freq;
             const float cs = metal::cos(angle);
@@ -3039,7 +3044,7 @@ inline std::tuple<mx::array, mx::array, mx::array> fused_full_attn_qkv_prep_rope
                     sq = metal::fma(v, v, sq);
                 }
                 const float inv_rms = metal::rsqrt(simd_sum(sq) / 256.0f + 1.0e-6f);
-                const size_t q_dst = (size_t(h) * size_t(L) + size_t(t)) * 256u;
+                const size_t q_dst = ((size_t(b) * 8u + size_t(h)) * size_t(L) + size_t(t)) * 256u;
                 float x0 = float(T(qv[0] * inv_rms * (1.0f + float(q_norm[lane]))));
                 float x1 = float(T(qv[1] * inv_rms * (1.0f + float(q_norm[lane + 32u]))));
                 q_out[q_dst + lane]       = T(x0 * cs - x1 * sn);
@@ -3063,7 +3068,7 @@ inline std::tuple<mx::array, mx::array, mx::array> fused_full_attn_qkv_prep_rope
                     sq = metal::fma(v, v, sq);
                 }
                 const float inv_rms = metal::rsqrt(simd_sum(sq) / 256.0f + 1.0e-6f);
-                const size_t kv_dst = (size_t(h) * size_t(L) + size_t(t)) * 256u;
+                const size_t kv_dst = ((size_t(b) * 2u + size_t(h)) * size_t(L) + size_t(t)) * 256u;
                 float x0 = float(T(kv[0] * inv_rms * (1.0f + float(k_norm[lane]))));
                 float x1 = float(T(kv[1] * inv_rms * (1.0f + float(k_norm[lane + 32u]))));
                 k_out[kv_dst + lane]       = T(x0 * cs - x1 * sn);
@@ -3082,41 +3087,45 @@ inline std::tuple<mx::array, mx::array, mx::array> fused_full_attn_qkv_prep_rope
         true,
         false);
 
-    int L = qkv_2d.shape(0);
-    int num_tgs = (L * 10 + 3) / 4;
+    int B = std::max(1, b_cfg);
+    int L = qkv_2d.shape(0) / B;
+    int num_tgs = (B * L * 10 + 3) / 4;
     auto outs = kernel(
         {qkv_2d, q_norm, k_norm},
-        {{1, 8, L, 256}, {1, 2, L, 256}, {1, 2, L, 256}},
+        {{B, 8, L, 256}, {B, 2, L, 256}, {B, 2, L, 256}},
         {qkv_2d.dtype(), qkv_2d.dtype(), qkv_2d.dtype()},
         {num_tgs * 128, 1, 1},
         {128, 1, 1},
-        {{"T", qkv_2d.dtype()}},
+        {{"T", qkv_2d.dtype()}, {"B_CFG", B}},
         std::nullopt,
         false,
         mx::Device::gpu);
     return {outs[0], outs[1], outs[2]};
 }
 
-// 4d. Zero-JIT Fused Full-Attention Transpose + Gate (`attn [1, 8, L, 256] * sigmoid(qkv[L, h*512+256..]) -> [L, 2048]`)
+// 4d. Zero-JIT Fused Full-Attention Transpose + Gate (`attn [B_cfg, 8, L, 256] * sigmoid(qkv[B_cfg*L, h*512+256..]) -> [B_cfg*L, 2048]`)
 inline mx::array fused_full_attn_transpose_gate(
-    const mx::array& attn_4d, // [1, 8, L, 256] BF16
-    const mx::array& qkv_2d)  // [L, 5120] BF16
+    const mx::array& attn_4d, // [B_cfg, 8, L, 256] BF16
+    const mx::array& qkv_2d)  // [B_cfg * L, 5120] BF16
 {
     static auto kernel = mx::fast::metal_kernel(
-        "ace_full_attn_transpose_gate_v4",
+        "ace_full_attn_transpose_gate_v5",
         {"attn", "qkv"},
         {"y"},
         R"(
             const uint gid = thread_position_in_grid.x; // 0..511 (vec4 across 2048)
-            const uint t = thread_position_in_grid.y;   // 0..L-1
-            const uint L = uint(qkv_shape[0]);
-            if (t >= L || gid >= 512u) return;
+            const uint bt = thread_position_in_grid.y;  // 0..B*L-1
+            const uint total_rows = uint(qkv_shape[0]);
+            const uint L = uint(attn_shape[2]);
+            if (bt >= total_rows || gid >= 512u) return;
 
+            const uint b = (bt >= L) ? 1u : 0u;
+            const uint t = bt - b * L;
             const uint h = gid >> 6;         // 0..7 (64 vec4s = 256 elems per head)
             const uint d4 = gid & 63u;       // 0..63
-            const size_t a_off = (size_t(h) * size_t(L) + size_t(t)) * 256u;
-            const size_t g_off = size_t(t) * 5120u + size_t(h) * 512u + 256u;
-            const size_t y_off = size_t(t) * 2048u;
+            const size_t a_off = ((size_t(b) * 8u + size_t(h)) * size_t(L) + size_t(t)) * 256u;
+            const size_t g_off = size_t(bt) * 5120u + size_t(h) * 512u + 256u;
+            const size_t y_off = size_t(bt) * 2048u;
 
             vec<T, 4> va = reinterpret_cast<const device vec<T, 4>*>(attn + a_off)[d4];
             vec<T, 4> vg = reinterpret_cast<const device vec<T, 4>*>(qkv + g_off)[d4];
@@ -3132,13 +3141,13 @@ inline mx::array fused_full_attn_transpose_gate(
         true,
         false);
 
-    int L = qkv_2d.shape(0);
+    int total_rows = qkv_2d.shape(0);
     auto a_c = attn_4d.flags().row_contiguous ? attn_4d : mx::contiguous(attn_4d);
     return kernel(
         {a_c, qkv_2d},
-        {{L, 2048}},
+        {{total_rows, 2048}},
         {qkv_2d.dtype()},
-        {512, L, 1},
+        {512, total_rows, 1},
         {256, 1, 1},
         {{"T", qkv_2d.dtype()}},
         std::nullopt,
@@ -3717,26 +3726,152 @@ inline mx::array m4_bf16_addmm_notg(
     const mx::array& a_2d,
     const mx::array& b_nk,
     const mx::array& res_2d) {
-    // Adaptive tile empirically optimal across M5 Max 256f (L=322) and 768f (L=834)!
     if (a_2d.shape(0) <= 512) {
         return m4_bf16_addmm_notg_tile<64, 128, 4>(a_2d, b_nk, res_2d);
     }
     return m4_bf16_addmm_notg_tile<64, 64, 4>(a_2d, b_nk, res_2d);
 }
 
-// 5b. Single-input DiT Refiner + OffsetRMSNorm (consumes pre-added `h0 = x + attn_out` from `m4_bf16_addmm_notg`!)
+// 5a-2. Bit-exact DiT `proj_in` Metal 4 fusion: `bfloat(float(bfloat(float(A @ B^T) + StaticF32) + BiasBF16) + float(MusicBF16))`!
+// Preserves the EXACT single-GEMM FP32 dot-product accumulation before BF16 rounding + bias + music_emb!
+template <int BM, int BN, int NSG>
+inline mx::array m4_bf16_proj_in_fused_tile(
+    const mx::array& target_bf16,      // [M, 2048] BF16
+    const mx::array& w_target_bf16,    // [2048, 2048] BF16
+    const mx::array& static_dot_f32,   // [M, 2048] FP32 (exact FP32 `static_feat @ W_static^T`)
+    const mx::array& bias_plus_music,  // [M, 2048] BF16? No: pass `proj_in_bias` [2048] BF16 and `music_emb` [M, 2048] BF16!
+    const mx::array& music_bf16)
+{
+    static const std::string hdr = R"(
+#include <metal_stdlib>
+#include <metal_simdgroup>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+)";
+    static auto kernel = []() {
+        std::string kname = "ace_m4_bf16_proj_in_exact_" + std::to_string(BM) + "x" +
+                            std::to_string(BN) + "_sg" + std::to_string(NSG);
+        std::string src = R"(
+            const int M = A_shape[0];
+            const int K = A_shape[1];
+            const int N = B_shape[0];
+            const int tile_m = int(threadgroup_position_in_grid.y) * BM_V;
+            const int tile_n = int(threadgroup_position_in_grid.x) * BN_V;
+            if (tile_m >= M || tile_n >= N) return;
+
+            constexpr auto desc = matmul2d_descriptor(
+                BM_V, BN_V, dynamic_length_v<int>,
+                false, true, false,
+                matmul2d_descriptor::mode::multiply);
+            matmul2d<desc, execution_simdgroups<NSG_V>> op;
+
+            auto cT = op.get_destination_cooperative_tensor<
+                tensor<device bfloat, dextents<int, 2>, tensor_inline>,
+                tensor<device bfloat, dextents<int, 2>, tensor_inline>,
+                float>();
+            tensor<device bfloat, dextents<int, 2>, tensor_inline> tA(
+                const_cast<device bfloat*>(A), dextents<int, 2>(K, M));
+            tensor<device bfloat, dextents<int, 2>, tensor_inline> tB(
+                const_cast<device bfloat*>(B), dextents<int, 2>(K, N));
+            auto sA = tA.slice(0, tile_m);
+            auto sB = tB.slice(0, tile_n);
+            op.run(sA, sB, cT);
+
+            auto cStat = op.get_destination_cooperative_tensor<
+                tensor<device bfloat, dextents<int, 2>, tensor_inline>,
+                tensor<device bfloat, dextents<int, 2>, tensor_inline>,
+                float>();
+            tensor<device float, dextents<int, 2>, tensor_inline> tStat(
+                const_cast<device float*>(StatF32), dextents<int, 2>(N, M));
+            auto sStat = tStat.slice(tile_n, tile_m);
+            cStat.load(sStat);
+
+            auto cBias = op.get_destination_cooperative_tensor<
+                tensor<device bfloat, dextents<int, 2>, tensor_inline>,
+                tensor<device bfloat, dextents<int, 2>, tensor_inline>,
+                bfloat>();
+            tensor<device bfloat, dextents<int, 2>, tensor_inline> tBias2d(
+                const_cast<device bfloat*>(Bias2d), dextents<int, 2>(N, M));
+            auto sBias = tBias2d.slice(tile_n, tile_m);
+            cBias.load(sBias);
+
+            auto cMus = op.get_destination_cooperative_tensor<
+                tensor<device bfloat, dextents<int, 2>, tensor_inline>,
+                tensor<device bfloat, dextents<int, 2>, tensor_inline>,
+                bfloat>();
+            tensor<device bfloat, dextents<int, 2>, tensor_inline> tMus(
+                const_cast<device bfloat*>(Music), dextents<int, 2>(N, M));
+            auto sMus = tMus.slice(tile_n, tile_m);
+            cMus.load(sMus);
+
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < cT.get_capacity(); ++i) {
+                if (cT.is_valid_element(i)) {
+                    bfloat proj = bfloat(float(bfloat(cT[i] + cStat[i])) + float(cBias[i]));
+                    cMus[i] = bfloat(float(proj) + float(cMus[i]));
+                }
+            }
+            tensor<device bfloat, dextents<int, 2>, tensor_inline> tC(C, dextents<int, 2>(N, M));
+            auto sC = tC.slice(tile_n, tile_m);
+            cMus.store(sC);
+        )";
+        auto rep = [&](const std::string& from, const std::string& to) {
+            size_t p = 0;
+            while ((p = src.find(from, p)) != std::string::npos) {
+                src.replace(p, from.size(), to);
+                p += to.size();
+            }
+        };
+        rep("BM_V", std::to_string(BM));
+        rep("BN_V", std::to_string(BN));
+        rep("NSG_V", std::to_string(NSG));
+        return mx::fast::metal_kernel(
+            kname, {"A", "B", "StatF32", "Bias2d", "Music"}, {"C"}, src, hdr, true, false);
+    }();
+
+    int M = target_bf16.shape(0);
+    int N = w_target_bf16.shape(0);
+    return kernel(
+        {target_bf16, w_target_bf16, static_dot_f32, bias_plus_music, music_bf16},
+        {{M, N}},
+        {mx::bfloat16},
+        {((N + BN - 1) / BN) * NSG * 32, (M + BM - 1) / BM, 1},
+        {NSG * 32, 1, 1},
+        {},
+        std::nullopt,
+        false,
+        mx::Device::gpu)[0];
+}
+
+inline mx::array m4_bf16_proj_in_fused(
+    const mx::array& target_bf16,
+    const mx::array& w_target_bf16,
+    const mx::array& static_dot_f32,
+    const mx::array& bias_2d_bf16,
+    const mx::array& music_bf16) {
+    if (target_bf16.shape(0) <= 512) {
+        return m4_bf16_proj_in_fused_tile<64, 128, 4>(
+            target_bf16, w_target_bf16, static_dot_f32, bias_2d_bf16, music_bf16);
+    }
+    return m4_bf16_proj_in_fused_tile<64, 64, 4>(
+        target_bf16, w_target_bf16, static_dot_f32, bias_2d_bf16, music_bf16);
+}
+
+// 5b. Single-input DiT Refiner + OffsetRMSNorm (consumes pre-added `h0 = x + attn_out`, supports B_cfg = 1 or 2!)
 inline std::pair<mx::array, mx::array> fused_dit_refiner_h0_rmsnorm(
-    const mx::array& h0_2d,     // [L, 2048] BF16
-    const mx::array& query,     // GDN: [1, L, 16, 128] | FullAttn: [1, 8, L, 256]
+    const mx::array& h0_2d,     // [B_cfg * L_per, 2048] BF16
+    const mx::array& query,     // GDN: [B_cfg, L_per, 16, 128] | FullAttn: [B_cfg, 8, L_per, 256]
     const mx::array& rf_key,    // [1, H, 16, D]
     const mx::array& rf_value,  // [1, H, 16, D]
     const mx::array& post_ln,   // [2048]
     float rf_scale,
     int audio_start,
     int valid_end,
-    bool is_linear) {
+    bool is_linear,
+    int b_cfg = 1) {
     static auto kernel = mx::fast::metal_kernel(
-        "ace_dit_refiner_h0_rmsnorm",
+        "ace_dit_refiner_h0_rmsnorm_v2",
         {"h0", "query", "rf_key", "rf_value", "post_ln", "meta", "fmeta"},
         {"h_out", "norm_out"},
         R"(
@@ -3744,13 +3879,16 @@ inline std::pair<mx::array, mx::array> fused_dit_refiner_h0_rmsnorm(
             const uint sg_id = simdgroup_index_in_threadgroup;
             const uint lane = thread_index_in_simdgroup;
 
-            const int L = meta[0];
+            const int L_per = meta[0];
             const int audio_start = meta[1];
             const int valid_end = meta[2];
-            if (int(row) >= L) return;
+            const int total_rows = h0_shape[0];
+            if (int(row) >= total_rows) return;
 
+            const int b = (B_CFG == 1) ? 0 : (int(row) >= L_per ? 1 : 0);
+            const int local_row = (B_CFG == 1) ? int(row) : (int(row) - b * L_per);
             const float ref_scale = fmeta[0];
-            const bool do_ref = (int(row) >= audio_start && int(row) < valid_end);
+            const bool do_ref = (local_row >= audio_start && local_row < valid_end);
             const size_t row_base = size_t(row) * 2048u;
 
             const uint col_v0 = sg_id * 64u + lane;
@@ -3815,7 +3953,7 @@ inline std::pair<mx::array, mx::array> fused_dit_refiner_h0_rmsnorm(
                 } else {
                     constexpr float inv_sqrt_d = 0.0625f;
                     const uint h = sg_id;
-                    const size_t q_off = (size_t(h) * size_t(L) + size_t(row)) * 256u;
+                    const size_t q_off = ((size_t(b) * 8u + size_t(h)) * size_t(L_per) + size_t(local_row)) * 256u;
                     const device vec<T, 4>* q4 = reinterpret_cast<const device vec<T, 4>*>(query + q_off);
                     vec<T, 4> vq0 = q4[lane];
                     vec<T, 4> vq1 = q4[32u + lane];
@@ -3914,18 +4052,19 @@ inline std::pair<mx::array, mx::array> fused_dit_refiner_h0_rmsnorm(
         true,
         false);
 
-    int L = h0_2d.shape(0);
-    int32_t meta_vals[3] = {L, audio_start, valid_end};
+    int total_rows = h0_2d.shape(0);
+    int L_per = total_rows / std::max(1, b_cfg);
+    int32_t meta_vals[3] = {L_per, audio_start, valid_end};
     float fmeta_vals[1] = {rf_scale};
     mx::array meta_arr(meta_vals, {3}, mx::int32);
     mx::array fmeta_arr(fmeta_vals, {1}, mx::float32);
     auto outs = kernel(
         {h0_2d, query, rf_key, rf_value, post_ln, meta_arr, fmeta_arr},
-        {{L, 2048}, {L, 2048}},
+        {{total_rows, 2048}, {total_rows, 2048}},
         {h0_2d.dtype(), h0_2d.dtype()},
-        {L * 256, 1, 1},
+        {total_rows * 256, 1, 1},
         {256, 1, 1},
-        {{"T", h0_2d.dtype()}, {"IS_LINEAR", is_linear ? 1 : 0}},
+        {{"T", h0_2d.dtype()}, {"IS_LINEAR", is_linear ? 1 : 0}, {"B_CFG", std::max(1, b_cfg)}},
         std::nullopt,
         false,
         mx::Device::gpu);
@@ -4074,7 +4213,7 @@ inline std::pair<mx::array, mx::array> fused_add_rms_norm_lm_2048(
     return {outs[0], outs[1]};
 }
 
-// 5e. Pure-functional `mx::compile`-compatible Split-K GQA FlashAttention (reads `ctx_len_arr [1] int32` -> ZERO recompile!)
+// 5e. Pure-functional `mx::compile`-compatible Full-Core GQA Split-K FlashAttention (`Q_LEN * 8` TGs saturating all 40 M5 Max cores)!
 inline mx::array fused_gqa_sdpa_d256_compiled(
     const mx::array& q_4d,        // [1, 8, Q_LEN, 256]
     const mx::array& k_ctx,       // [N_L, 2, CAP, 256]
@@ -4090,9 +4229,9 @@ inline mx::array fused_gqa_sdpa_d256_compiled(
         {"out"},
         R"(
             const uint q_pos = threadgroup_position_in_grid.x;
-            const uint h = threadgroup_position_in_grid.y;
-            const uint sg_id = simdgroup_index_in_threadgroup;
-            const uint lane = thread_index_in_simdgroup;
+            const uint h = threadgroup_position_in_grid.y;      // 0..7 (48..64 TGs -> all 40 M5 Max cores active!)
+            const uint sg_id = simdgroup_index_in_threadgroup;  // 0..3
+            const uint lane = thread_index_in_simdgroup;        // 0..31
 
             const int ctx_len = ctx_len_arr[0];
             const int cap = k_ctx_shape[2];
@@ -4192,8 +4331,11 @@ inline mx::array fused_gqa_sdpa_d256_compiled(
         true,
         false);
     int q_len = q_4d.shape(2);
+    auto qc = q_4d.flags().row_contiguous ? q_4d : mx::contiguous(q_4d);
+    auto kb = k_blk.flags().row_contiguous ? k_blk : mx::contiguous(k_blk);
+    auto vb = v_blk.flags().row_contiguous ? v_blk : mx::contiguous(v_blk);
     return kernel(
-        {mx::contiguous(q_4d), k_ctx, v_ctx, mx::contiguous(k_blk), mx::contiguous(v_blk), ctx_len_arr},
+        {qc, k_ctx, v_ctx, kb, vb, ctx_len_arr},
         {{q_len, 2048}},
         {q_4d.dtype()},
         {q_len * 128, 8, 1},
@@ -4204,25 +4346,26 @@ inline mx::array fused_gqa_sdpa_d256_compiled(
         mx::Device::gpu)[0];
 }
 
-// 5f. Pure-functional `mx::compile`-compatible Causal Split-K GQA FlashAttention + Fused `* sigmoid(gate)`!
-inline mx::array fused_gqa_sdpa_d256_gated_compiled(
+// 5f. Pure-functional `mx::compile`-compatible Full-Core Causal GQA Split-K FlashAttention + Strided `qkv_2d` Gate!
+// Saturates all 40 M5 Max cores (`Q_LEN * 8 = 48` TGs, SLC-cached KV) while eliminating `gate_2d` slice & copy!
+inline mx::array fused_gqa_sdpa_d256_gated_qkv_compiled(
     const mx::array& q_4d,
     const mx::array& k_ctx,
     const mx::array& v_ctx,
     const mx::array& k_blk,
     const mx::array& v_blk,
-    const mx::array& gate_2d,     // [Q_LEN, 2048]
+    const mx::array& qkv_2d,      // [Q_LEN, 5120] BF16
     const mx::array& ctx_len_arr, // [1] int32
     int layer_idx) {
     static auto kernel = mx::fast::metal_kernel(
-        "ace_gqa_sdpa_d256_blk_gated_compiled",
-        {"q", "k_ctx", "v_ctx", "k_blk", "v_blk", "gate", "ctx_len_arr"},
+        "ace_gqa_sdpa_d256_blk_gated_qkv_compiled",
+        {"q", "k_ctx", "v_ctx", "k_blk", "v_blk", "qkv", "ctx_len_arr"},
         {"out"},
         R"(
             const uint q_pos = threadgroup_position_in_grid.x;
-            const uint h = threadgroup_position_in_grid.y;
-            const uint sg_id = simdgroup_index_in_threadgroup;
-            const uint lane = thread_index_in_simdgroup;
+            const uint h = threadgroup_position_in_grid.y;      // 0..7 (48 TGs -> all 40 M5 Max cores active!)
+            const uint sg_id = simdgroup_index_in_threadgroup;  // 0..3
+            const uint lane = thread_index_in_simdgroup;        // 0..31
 
             const int ctx_len = ctx_len_arr[0];
             const int cap = k_ctx_shape[2];
@@ -4312,10 +4455,11 @@ inline mx::array fused_gqa_sdpa_d256_gated_compiled(
                 const float inv_L = 1.0f / max(L, 1e-20f);
                 out0 *= inv_L;
                 out1 *= inv_L;
-                const size_t out_off = size_t(q_pos) * 2048u + size_t(h) * 256u;
-                const device vec<T, 4>* g4 = reinterpret_cast<const device vec<T, 4>*>(gate + out_off);
+                const size_t g_off = size_t(q_pos) * 5120u + size_t(h) * 512u + 256u;
+                const device vec<T, 4>* g4 = reinterpret_cast<const device vec<T, 4>*>(qkv + g_off);
                 vec<T, 4> vg0 = g4[lane];
                 vec<T, 4> vg1 = g4[32u + lane];
+                const size_t out_off = size_t(q_pos) * 2048u + size_t(h) * 256u;
                 device vec<T, 4>* o4 = reinterpret_cast<device vec<T, 4>*>(out + out_off);
                 o4[lane] = vec<T, 4>(
                     T(out0.x / (1.0f + metal::exp(-float(vg0[0])))),
@@ -4333,8 +4477,11 @@ inline mx::array fused_gqa_sdpa_d256_gated_compiled(
         true,
         false);
     int q_len = q_4d.shape(2);
+    auto qc = q_4d.flags().row_contiguous ? q_4d : mx::contiguous(q_4d);
+    auto kb = k_blk.flags().row_contiguous ? k_blk : mx::contiguous(k_blk);
+    auto vb = v_blk.flags().row_contiguous ? v_blk : mx::contiguous(v_blk);
     return kernel(
-        {mx::contiguous(q_4d), k_ctx, v_ctx, mx::contiguous(k_blk), mx::contiguous(v_blk), mx::contiguous(gate_2d), ctx_len_arr},
+        {qc, k_ctx, v_ctx, kb, vb, qkv_2d, ctx_len_arr},
         {{q_len, 2048}},
         {q_4d.dtype()},
         {q_len * 128, 8, 1},

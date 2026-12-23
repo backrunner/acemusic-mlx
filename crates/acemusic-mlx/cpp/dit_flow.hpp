@@ -38,10 +38,10 @@ struct TextTowerGdnLayer {
         int S = x_2d.shape(0);
         auto qkvzba = in_proj_qkvzba.forward(x_2d); // [S, 8224] BF16
         auto prep = metal_ops::fused_dit_conv4_gdn_prep(
-            qkvzba, conv1d_weight_2d, A_log, dt_bias, /*reverse_dir=*/false, S, /*need_refiner=*/false);
+            qkvzba, conv1d_weight_2d, A_log, dt_bias, /*reverse_dir=*/false, S, /*need_refiner=*/false, 1);
         auto gdu = mx::fast::gated_delta_update(prep[0], prep[1], prep[2], prep[3], prep[4], zero_state);
         auto gated = metal_ops::fused_gated_rmsnorm_silu_strided(
-            gdu[0], norm_weight, qkvzba, /*reverse_dir=*/false, S); // [S, 2048] BF16
+            gdu[0], norm_weight, qkvzba, /*reverse_dir=*/false, S, 1); // [S, 2048] BF16
         return out_proj.forward(gated); // [S, 1024] BF16
     }
 };
@@ -127,14 +127,15 @@ struct DitBidirGdnLayer {
         bool reverse_dir,
         int valid_end,
         bool need_refiner,
-        const mx::array& zero_state) const {
-        auto qkvzba = in_proj_qkvzba.forward(x_2d); // [L, 8224] BF16
+        const mx::array& zero_state,
+        int b_cfg = 1) const {
+        auto qkvzba = in_proj_qkvzba.forward(x_2d); // [B_cfg * L, 8224] BF16
         auto prep = metal_ops::fused_dit_conv4_gdn_prep(
-            qkvzba, conv1d_weight_2d, A_log, dt_bias, reverse_dir, valid_end, need_refiner);
+            qkvzba, conv1d_weight_2d, A_log, dt_bias, reverse_dir, valid_end, need_refiner, b_cfg);
         auto gdu = mx::fast::gated_delta_update(prep[0], prep[1], prep[2], prep[3], prep[4], zero_state);
         auto gated = metal_ops::fused_gated_rmsnorm_silu_strided(
-            gdu[0], norm_weight, qkvzba, reverse_dir, valid_end); // [L, 2048] BF16
-        mx::array out = out_proj.forward(gated); // [L, 2048] BF16
+            gdu[0], norm_weight, qkvzba, reverse_dir, valid_end, b_cfg); // [B_cfg * L, 2048] BF16
+        mx::array out = out_proj.forward(gated); // [B_cfg * L, 2048] BF16
         mx::array q_ref = need_refiner ? prep[5] : mx::array(0.0f);
         return {out, q_ref};
     }
@@ -145,13 +146,14 @@ struct DitBidirGdnLayer {
         bool reverse_dir,
         int valid_end,
         bool need_refiner,
-        const mx::array& zero_state) const {
-        auto qkvzba = in_proj_qkvzba.forward(norm_in); // [L, 8224] BF16
+        const mx::array& zero_state,
+        int b_cfg = 1) const {
+        auto qkvzba = in_proj_qkvzba.forward(norm_in); // [B_cfg * L, 8224] BF16
         auto prep = metal_ops::fused_dit_conv4_gdn_prep(
-            qkvzba, conv1d_weight_2d, A_log, dt_bias, reverse_dir, valid_end, need_refiner);
+            qkvzba, conv1d_weight_2d, A_log, dt_bias, reverse_dir, valid_end, need_refiner, b_cfg);
         auto gdu = mx::fast::gated_delta_update(prep[0], prep[1], prep[2], prep[3], prep[4], zero_state);
         auto gated = metal_ops::fused_gated_rmsnorm_silu_strided(
-            gdu[0], norm_weight, qkvzba, reverse_dir, valid_end); // [L, 2048] BF16
+            gdu[0], norm_weight, qkvzba, reverse_dir, valid_end, b_cfg); // [B_cfg * L, 2048] BF16
         mx::array h0 = metal_ops::m4_bf16_addmm_notg(gated, out_proj.weight, x_2d);
         mx::array q_ref = need_refiner ? prep[5] : mx::array(0.0f);
         return {h0, q_ref};
@@ -167,15 +169,15 @@ struct DitFullAttnLayer {
     std::pair<mx::array, mx::array> forward(
         const mx::array& x_2d,
         const std::optional<mx::array>& attn_mask,
-        bool need_query) const {
-        auto qkv = qkv_proj.forward(x_2d); // [L, 5120] BF16
-        auto [q, k, v] = metal_ops::fused_full_attn_qkv_prep_rope(qkv, q_norm, k_norm);
+        bool need_query,
+        int b_cfg = 1) const {
+        auto qkv = qkv_proj.forward(x_2d); // [B_cfg * L, 5120] BF16
+        auto [q, k, v] = metal_ops::fused_full_attn_qkv_prep_rope(qkv, q_norm, k_norm, b_cfg);
 
         mx::array attn = attn_mask.has_value()
             ? mx::fast::scaled_dot_product_attention(q, k, v, 0.0625f, -1, "", *attn_mask)
             : mx::fast::scaled_dot_product_attention(q, k, v, 0.0625f, -1, "");
-        mx::array out = o_proj.forward(metal_ops::fused_full_attn_transpose_gate(attn, qkv)); // [L, 2048] BF16
-        // `q` is ALREADY [1, 8, L, 256] with RoPE applied — zero transpose needed for Refiner!
+        mx::array out = o_proj.forward(metal_ops::fused_full_attn_transpose_gate(attn, qkv)); // [B_cfg * L, 2048] BF16
         mx::array rq = need_query ? q : mx::array(0.0f);
         return {out, rq};
     }
@@ -184,9 +186,10 @@ struct DitFullAttnLayer {
         const mx::array& x_2d,
         const mx::array& norm_in,
         const std::optional<mx::array>& attn_mask,
-        bool need_query) const {
-        auto qkv = qkv_proj.forward(norm_in); // [L, 5120] BF16
-        auto [q, k, v] = metal_ops::fused_full_attn_qkv_prep_rope(qkv, q_norm, k_norm);
+        bool need_query,
+        int b_cfg = 1) const {
+        auto qkv = qkv_proj.forward(norm_in); // [B_cfg * L, 5120] BF16
+        auto [q, k, v] = metal_ops::fused_full_attn_qkv_prep_rope(qkv, q_norm, k_norm, b_cfg);
         mx::array attn = attn_mask.has_value()
             ? mx::fast::scaled_dot_product_attention(q, k, v, 0.0625f, -1, "", *attn_mask)
             : mx::fast::scaled_dot_product_attention(q, k, v, 0.0625f, -1, "");
@@ -209,9 +212,7 @@ struct DitBackboneLayer {
     LinearWeight down_proj;    // [2048, 6144] BF16
 
     // Pipelined layer step: consumes pre-normalized `norm_in` and fuses trailing ResidualAdd with
-    // `next_norm_w` (returning `{next_seq, next_norm_in}`).
-    // When `tail_audio_frames > 0` (final layer), slices strictly to `[L - tail_audio_frames .. L)`
-    // BEFORE the row-independent MLP (bit-exact skip of text+time prefix FLOPs on layer 23!).
+    // `next_norm_w` (returning `{next_seq, next_norm_in}`). Supports B_cfg = 1 or 2!
     std::pair<mx::array, mx::array> forward_fused(
         const mx::array& x_2d,
         const mx::array& norm_in,
@@ -221,28 +222,45 @@ struct DitBackboneLayer {
         int valid_end,
         const mx::array& zero_state,
         bool use_metal4,
-        int tail_audio_frames = 0) const {
+        int tail_audio_frames = 0,
+        int b_cfg = 1) const {
         bool has_ref = refiner.has_value();
         mx::array h{0.0f};
         mx::array h_post{0.0f};
+
+        auto slice_tail = [&](mx::array& a, mx::array& b) {
+            if (tail_audio_frames <= 0) return;
+            int L_per = a.shape(0) / b_cfg;
+            if (b_cfg == 1) {
+                a = mx::slice(a, {L_per - tail_audio_frames, 0}, {L_per, 2048});
+                b = mx::slice(b, {L_per - tail_audio_frames, 0}, {L_per, 2048});
+            } else {
+                a = mx::reshape(
+                    mx::slice(mx::reshape(a, {b_cfg, L_per, 2048}), {0, L_per - tail_audio_frames, 0}, {b_cfg, L_per, 2048}),
+                    {b_cfg * tail_audio_frames, 2048});
+                b = mx::reshape(
+                    mx::slice(mx::reshape(b, {b_cfg, L_per, 2048}), {0, L_per - tail_audio_frames, 0}, {b_cfg, L_per, 2048}),
+                    {b_cfg * tail_audio_frames, 2048});
+            }
+        };
 
         if (use_metal4 && !down_proj.quantized) {
             mx::array h0{0.0f};
             mx::array query{0.0f};
             if (!is_linear) {
-                auto res = self_attn->forward_fused_addmm(x_2d, norm_in, attn_mask, has_ref);
+                auto res = self_attn->forward_fused_addmm(x_2d, norm_in, attn_mask, has_ref, b_cfg);
                 h0 = std::move(res.first);
                 query = std::move(res.second);
             } else {
                 bool is_odd = ((index % 2) == 1);
-                auto res = linear_attn->forward_fused_addmm(x_2d, norm_in, is_odd, valid_end, has_ref, zero_state);
+                auto res = linear_attn->forward_fused_addmm(x_2d, norm_in, is_odd, valid_end, has_ref, zero_state, b_cfg);
                 h0 = std::move(res.first);
                 query = std::move(res.second);
             }
             if (has_ref) {
                 auto p = metal_ops::fused_dit_refiner_h0_rmsnorm(
                     h0, query, refiner->key, refiner->value,
-                    post_attention_layernorm, refiner->scale, audio_start, valid_end, is_linear);
+                    post_attention_layernorm, refiner->scale, audio_start, valid_end, is_linear, b_cfg);
                 h = std::move(p.first);
                 h_post = std::move(p.second);
             } else {
@@ -250,11 +268,7 @@ struct DitBackboneLayer {
                 h_post = metal_ops::fused_offset_rms_norm(h, post_attention_layernorm);
             }
 
-            if (tail_audio_frames > 0) {
-                int L_total = h.shape(0);
-                h = mx::slice(h, {L_total - tail_audio_frames, 0}, {L_total, 2048});
-                h_post = mx::slice(h_post, {L_total - tail_audio_frames, 0}, {L_total, 2048});
-            }
+            slice_tail(h, h_post);
             auto act = metal_ops::fused_split_swiglu(gate_up_proj.forward(h_post));
             mx::array next_seq = metal_ops::m4_bf16_addmm_notg(act, down_proj.weight, h);
             mx::array next_norm = metal_ops::fused_offset_rms_norm(next_seq, next_norm_w);
@@ -265,29 +279,25 @@ struct DitBackboneLayer {
         mx::array update{0.0f};
         mx::array query{0.0f};
         if (!is_linear) {
-            auto res = self_attn->forward(norm_in, attn_mask, has_ref);
+            auto res = self_attn->forward(norm_in, attn_mask, has_ref, b_cfg);
             update = std::move(res.first);
-            query = std::move(res.second); // [1, 8, L_total, 256]
+            query = std::move(res.second);
         } else {
             bool is_odd = ((index % 2) == 1);
-            auto res = linear_attn->forward(norm_in, is_odd, valid_end, has_ref, zero_state);
+            auto res = linear_attn->forward(norm_in, is_odd, valid_end, has_ref, zero_state, b_cfg);
             update = std::move(res.first);
-            query = std::move(res.second); // [1, L_total, 16, 128]
+            query = std::move(res.second);
         }
 
         auto p = has_ref
             ? metal_ops::fused_dit_refiner_add_rmsnorm(
                   x_2d, update, query, refiner->key, refiner->value,
-                  post_attention_layernorm, refiner->scale, audio_start, valid_end, is_linear)
+                  post_attention_layernorm, refiner->scale, audio_start, valid_end, is_linear, b_cfg)
             : metal_ops::fused_add_offset_rmsnorm(x_2d, update, post_attention_layernorm);
         h = std::move(p.first);
         h_post = std::move(p.second);
 
-        if (tail_audio_frames > 0) {
-            int L_total = h.shape(0);
-            h = mx::slice(h, {L_total - tail_audio_frames, 0}, {L_total, 2048});
-            h_post = mx::slice(h_post, {L_total - tail_audio_frames, 0}, {L_total, 2048});
-        }
+        slice_tail(h, h_post);
         auto act = metal_ops::fused_split_swiglu(gate_up_proj.forward(h_post));
         auto mlp_out = down_proj.forward(act);
         return metal_ops::fused_add_offset_rmsnorm(h, mlp_out, next_norm_w);
@@ -313,6 +323,7 @@ public:
         auto [wmap, _meta] = mx::load_safetensors(weights_path_.string());
 
         zero_gdn_state_ = mx::zeros({1, 16, 128, 128}, mx::float32);
+        zero_gdn_state_2x_ = mx::zeros({2, 16, 128, 128}, mx::float32);
 
         if (!on_demand_text_) {
             // Lossless BF16 resident text encoders (faster than 4-bit AND eliminates 11.7 dB SNR loss!)
@@ -349,8 +360,15 @@ public:
         src_proj_ = load_linear(wmap, "model.src_proj", 0);
 
         // proj_in.weight is [2048, 8192, 1] -> squeeze axis 2 to [2048, 8192]
+        // Split into dynamic target [2048, 2048] and window-invariant static [2048, 6144] (skips 75% GEMM + 12.6MB concat/NFE!)
         proj_in_.weight = mx::contiguous(mx::squeeze(must_get(wmap, "model.proj_in.weight"), -1));
         proj_in_.bias = must_get(wmap, "model.proj_in.bias");
+        proj_in_target_w_ = mx::contiguous(mx::slice(proj_in_.weight, {0, 0}, {2048, 2048}));
+        proj_in_target_w_t_ = mx::contiguous(mx::swapaxes(proj_in_target_w_, -1, -2));
+        proj_in_static_w_f32_t_ = mx::contiguous(
+            mx::astype(mx::swapaxes(mx::slice(proj_in_.weight, {0, 2048}, {2048, 8192}), -1, -2), mx::float32));
+        prompt_null_proj_ = mx::contiguous(prompt_proj_.forward(prompt_null_emb_));
+        lyrics_null_proj_ = mx::contiguous(lyric_proj_.forward(lyrics_null_emb_));
 
         t_mlp_0_ = load_linear(wmap, "model.t_embed.mlp.0", 0);
         t_mlp_2_ = load_linear(wmap, "model.t_embed.mlp.2", 0);
@@ -371,9 +389,11 @@ public:
         // Load 24 unquantized BF16 2B DiT backbone layers (fused qkvzba & gate_up!)
         backbone_layers_.resize(24);
         std::vector<mx::array> to_eval = {
-            zero_gdn_state_, prompt_null_emb_, lyrics_null_emb_, silence_latents_, vocal_null_token_,
+            zero_gdn_state_, zero_gdn_state_2x_, prompt_null_emb_, lyrics_null_emb_,
+            prompt_null_proj_, lyrics_null_proj_, silence_latents_, vocal_null_token_,
             music_token_embed_, music_token_proj_t_, mask_embed_, time_embed_,
-            proj_in_.weight, *proj_in_.bias, final_norm_, proj_out_weight_, proj_out_bias_, sin_freqs_
+            proj_in_.weight, *proj_in_.bias, proj_in_target_w_, proj_in_target_w_t_, proj_in_static_w_f32_t_,
+            final_norm_, proj_out_weight_, proj_out_bias_, sin_freqs_
         };
         prompt_proj_.collect_eval(to_eval);
         lyric_proj_.collect_eval(to_eval);
@@ -508,8 +528,8 @@ public:
             {prompt_proj_.forward(p_enc), lyric_proj_.forward(l_enc), vocal_null_token_}, 0));
         mx::array null_cond = mx::contiguous(mx::concatenate(
             {
-                prompt_proj_.forward(mx::broadcast_to(prompt_null_emb_, {Lp, 1024})),
-                lyric_proj_.forward(mx::broadcast_to(lyrics_null_emb_, {Ll, 1024})),
+                mx::broadcast_to(prompt_null_proj_, {Lp, 2048}),
+                mx::broadcast_to(lyrics_null_proj_, {Ll, 2048}),
                 vocal_null_token_,
             },
             0));
@@ -540,7 +560,8 @@ public:
         bool dynamic_unpadded,
         bool full_context,
         AceCancelCallback cancel_cb,
-        void* cancel_user_data) {
+        void* cancel_user_data,
+        const std::optional<mx::array>& gpu_ref_overlap = std::nullopt) {
         auto it = cond_store_.find(condition_id);
         if (it == cond_store_.end()) {
             throw std::runtime_error("Unknown or evicted DiT condition_id");
@@ -590,7 +611,13 @@ public:
             padded_codes[i] = std::clamp(c, 0, 32767);
         }
         mx::array codes_arr(padded_codes.data(), {model_frames}, mx::int32);
-        mx::array music_emb = mx::matmul(mx::take(music_token_embed_, codes_arr, 0), music_token_proj_t_);
+        mx::array music_emb = mx::contiguous(
+            mx::matmul(mx::take(music_token_embed_, codes_arr, 0), music_token_proj_t_));
+        // Precompute window-invariant exact FP32 `static_feat @ W_static^T` ONCE per window (preserves single-BF16 rounding!)
+        mx::array static_dot_f32 = mx::contiguous(
+            mx::matmul(mx::astype(static_feat, mx::float32), proj_in_static_w_f32_t_));
+        mx::array proj_bias_2d = mx::contiguous(
+            mx::broadcast_to(mx::reshape(*proj_in_.bias, {1, 2048}), {model_frames, 2048}));
 
         // 2. Attention mask & valid frame mask
         int L_text = cond.text.shape(0);
@@ -644,25 +671,55 @@ public:
         std::optional<mx::array> ref_arr;
         std::optional<mx::array> ref_locked;
         std::optional<mx::array> noise_locked;
-        if (overlap_frames > 0 && ref_latents_ptr != nullptr) {
+        if (overlap_frames > 0 && gpu_ref_overlap.has_value()) {
+            ref_arr = *gpu_ref_overlap;
+        } else if (overlap_frames > 0 && ref_latents_ptr != nullptr) {
             ref_arr = mx::array(ref_latents_ptr, {overlap_frames, DIT_LATENT_DIM}, mx::float32);
-            if (locked > 0) {
-                ref_locked = mx::slice(*ref_arr, {0, 0}, {locked, DIT_LATENT_DIM});
-                noise_locked = mx::slice(noise, {0, 0}, {locked, DIT_LATENT_DIM});
-            }
+        }
+        if (ref_arr.has_value() && locked > 0) {
+            ref_locked = mx::slice(*ref_arr, {0, 0}, {locked, DIT_LATENT_DIM});
+            noise_locked = mx::slice(noise, {0, 0}, {locked, DIT_LATENT_DIM});
         }
 
-        mx::eval(std::vector<mx::array>{static_feat, music_emb, noise});
-
-        // 4. Timestep grid (`u = linspace(1, 0, steps + 1)`, shift = 1.0)
+        // 4. Timestep grid (`u = linspace(1, 0, steps + 1)`, shift = 1.0) & batched `t_emb_all` precompute!
         std::vector<float> grid(steps + 1);
         for (int i = 0; i <= steps; ++i) {
             grid[i] = 1.0f - static_cast<float>(i) / static_cast<float>(steps);
         }
+        std::vector<float> eval_ts;
+        if (sampler == ACE_DIT_SAMPLER_MIDPOINT) {
+            eval_ts.reserve(steps * 2);
+            for (int step = 0; step < steps; ++step) {
+                float h = grid[step] - grid[step + 1];
+                eval_ts.push_back(grid[step]);
+                eval_ts.push_back(grid[step] - 0.5f * h);
+            }
+        } else if (sampler == ACE_DIT_SAMPLER_EULER) {
+            eval_ts.reserve(steps);
+            for (int step = 0; step < steps; ++step) eval_ts.push_back(grid[step]);
+        } else {
+            eval_ts.reserve(steps + 1);
+            float h0 = grid[0] - grid[1];
+            eval_ts.push_back(grid[0]);
+            eval_ts.push_back(grid[0] - 0.5f * h0);
+            for (int step = 1; step < steps; ++step) eval_ts.push_back(grid[step]);
+        }
+        int n_evals = static_cast<int>(eval_ts.size());
+        mx::array t_col(eval_ts.data(), {n_evals, 1}, mx::float32);
+        mx::array thetas = mx::multiply(t_col, mx::reshape(sin_freqs_, {1, 128}));
+        mx::array t_sin_all = mx::astype(mx::concatenate({mx::cos(thetas), mx::sin(thetas)}, 1), mx::bfloat16);
+        mx::array t_emb_all = mx::contiguous(t_mlp_2_.forward(silu(t_mlp_0_.forward(t_sin_all)))); // [n_evals, 2048]
+
+        mx::async_eval(std::vector<mx::array>{static_dot_f32, proj_bias_2d, music_emb, t_emb_all, noise});
 
         std::optional<mx::array> apg_momentum_buf;
+        int eval_cursor = 0;
 
-        auto eval_velocity = [&](mx::array x_state, float t_val, bool is_midpoint) -> mx::array {
+        auto eval_velocity = [&](mx::array x_state, bool is_midpoint) -> mx::array {
+            float t_val = eval_ts[eval_cursor];
+            mx::array t_emb = mx::slice(t_emb_all, {eval_cursor, 0}, {eval_cursor + 1, 2048});
+            eval_cursor++;
+
             if (locked > 0 && ref_locked.has_value()) {
                 auto interp = mx::add(
                     mx::multiply(mx::array(1.0f - t_val, mx::float32), *ref_locked),
@@ -671,18 +728,13 @@ public:
                 x_state = mx::concatenate({interp, tail}, 0);
             }
 
-            mx::array pred = mx::astype(
-                forward_backbone(
-                    x_state, static_feat, music_emb, cond.text, t_val,
-                    attn_mask, audio_start, valid_end, audio_valid_mask_2d),
-                mx::float32);
-
+            mx::array pred{0.0f};
             if (cfg_scale > 1.0f) {
-                mx::array uncond = mx::astype(
-                    forward_backbone(
-                        x_state, static_feat, music_emb, cond.null, t_val,
-                        attn_mask, audio_start, valid_end, audio_valid_mask_2d),
-                    mx::float32);
+                auto [p_bf16, u_bf16] = forward_backbone_guided2x(
+                    x_state, static_dot_f32, proj_bias_2d, music_emb, cond.text, cond.null, t_emb,
+                    attn_mask, audio_start, model_frames, valid_end);
+                pred = mx::astype(p_bf16, mx::float32);
+                mx::array uncond = mx::astype(u_bf16, mx::float32);
                 mx::array diff = mx::subtract(pred, uncond);
                 if (apg_momentum_buf.has_value()) {
                     diff = mx::add(diff, mx::multiply(mx::array(-0.75f, mx::float32), *apg_momentum_buf));
@@ -699,6 +751,12 @@ public:
                 auto parallel = mx::multiply(mx::sum(mx::multiply(clipped, unit), 0, true), unit);
                 auto ortho = mx::subtract(clipped, parallel);
                 pred = mx::add(pred, mx::multiply(mx::array(cfg_scale - 1.0f, mx::float32), ortho));
+            } else {
+                pred = mx::astype(
+                    forward_backbone_single(
+                        x_state, static_dot_f32, proj_bias_2d, music_emb, cond.text, t_emb,
+                        attn_mask, audio_start, model_frames, valid_end),
+                    mx::float32);
             }
 
             return (frames < model_frames) ? mx::multiply(pred, valid_f32) : pred;
@@ -717,6 +775,7 @@ public:
 
         if (sampler == ACE_DIT_SAMPLER_MIDPOINT) {
             // Official ACE-Music-V1-Flash default: Explicit 2nd-order Midpoint (`2 * steps` NFE)
+            // 1-NFE double-buffered GPU pipelining minimizes TTFA AND saves ~500 MiB peak MLX memory!
             for (int step = 0; step < steps; ++step) {
                 if (cancel_cb && cancel_cb(cancel_user_data) != 0) {
                     throw std::runtime_error("Generation cancelled during DiT Flow-Matching");
@@ -725,11 +784,17 @@ public:
                 float t_next = grid[step + 1];
                 float h = t_cur - t_next;
 
-                mx::array v0 = eval_velocity(x, t_cur, /*is_midpoint=*/false);
+                mx::array v0 = eval_velocity(x, /*is_midpoint=*/false);
                 mx::array x_mid = mx::subtract(x, mx::multiply(mx::array(0.5f * h, mx::float32), v0));
-                pipeline_step(x_mid);
+                if (cfg_scale > 1.0f && apg_momentum_buf.has_value()) {
+                    mx::async_eval(std::vector<mx::array>{x_mid, *apg_momentum_buf});
+                    if (prev_in_flight.has_value()) mx::eval(*prev_in_flight);
+                    prev_in_flight = x_mid;
+                } else {
+                    pipeline_step(x_mid);
+                }
 
-                mx::array v_mid = eval_velocity(x_mid, t_cur - 0.5f * h, /*is_midpoint=*/true);
+                mx::array v_mid = eval_velocity(x_mid, /*is_midpoint=*/true);
                 x = mx::subtract(x, mx::multiply(mx::array(h, mx::float32), v_mid));
                 pipeline_step(x);
             }
@@ -741,7 +806,7 @@ public:
                 float t_cur = grid[step];
                 float t_next = grid[step + 1];
                 float h = t_cur - t_next;
-                mx::array vi = eval_velocity(x, t_cur, /*is_midpoint=*/false);
+                mx::array vi = eval_velocity(x, /*is_midpoint=*/false);
                 x = mx::subtract(x, mx::multiply(mx::array(h, mx::float32), vi));
                 pipeline_step(x);
             }
@@ -758,16 +823,16 @@ public:
                 float h = t_cur - t_next;
 
                 if (step == 0) {
-                    mx::array v0 = eval_velocity(x, t_cur, /*is_midpoint=*/false);
+                    mx::array v0 = eval_velocity(x, /*is_midpoint=*/false);
                     history.push_back({t_cur, v0});
                     mx::array x_mid = mx::subtract(x, mx::multiply(mx::array(0.5f * h, mx::float32), v0));
                     mx::async_eval(std::vector<mx::array>{x_mid, history[0].second});
                     prev_in_flight = x_mid;
-                    mx::array v_mid = eval_velocity(x_mid, t_cur - 0.5f * h, /*is_midpoint=*/true);
+                    mx::array v_mid = eval_velocity(x_mid, /*is_midpoint=*/true);
                     x = mx::subtract(x, mx::multiply(mx::array(h, mx::float32), v_mid));
                     pipeline_step(x);
                 } else {
-                    mx::array vi = eval_velocity(x, t_cur, /*is_midpoint=*/false);
+                    mx::array vi = eval_velocity(x, /*is_midpoint=*/false);
                     history.insert(history.begin(), {t_cur, vi});
                     if (history.size() > 3) history.pop_back();
 
@@ -843,10 +908,13 @@ private:
     bool on_demand_text_ = false;
     bool use_metal4_ = false;
     mx::array zero_gdn_state_{0.0f};
+    mx::array zero_gdn_state_2x_{0.0f};
     std::optional<CausalTextTower> prompt_encoder_;
     std::optional<CausalTextTower> lyrics_encoder_;
     mx::array prompt_null_emb_{0.0f};
     mx::array lyrics_null_emb_{0.0f};
+    mx::array prompt_null_proj_{0.0f};
+    mx::array lyrics_null_proj_{0.0f};
     mx::array silence_latents_{0.0f};
     mx::array vocal_null_token_{0.0f};
 
@@ -860,6 +928,9 @@ private:
     LinearWeight target_proj_;
     LinearWeight src_proj_;
     LinearWeight proj_in_;
+    mx::array proj_in_target_w_{0.0f};
+    mx::array proj_in_target_w_t_{0.0f};
+    mx::array proj_in_static_w_f32_t_{0.0f};
     LinearWeight t_mlp_0_;
     LinearWeight t_mlp_2_;
     mx::array final_norm_{0.0f};
@@ -1010,47 +1081,90 @@ private:
         return mx::slice(tiled, {0, 0}, {model_frames, DIT_LATENT_DIM});
     }
 
-    mx::array forward_backbone(
+    mx::array compute_audio_tokens(
         const mx::array& latent_f32,
-        const mx::array& static_feat,
+        const mx::array& static_dot_f32,
+        const mx::array& proj_bias_2d,
+        const mx::array& music_emb) const {
+        mx::array target = target_proj_.forward(mx::astype(latent_f32, mx::bfloat16)); // [model_frames, 2048]
+        if (use_metal4_) {
+            return metal_ops::m4_bf16_proj_in_fused(
+                target, proj_in_target_w_, static_dot_f32, proj_bias_2d, music_emb);
+        }
+        mx::array t_dot_f32 = mx::matmul(mx::astype(target, mx::float32), mx::astype(proj_in_target_w_t_, mx::float32));
+        mx::array proj = mx::add(mx::astype(mx::add(t_dot_f32, static_dot_f32), mx::bfloat16), proj_bias_2d);
+        return mx::add(proj, music_emb);
+    }
+
+    mx::array forward_backbone_single(
+        const mx::array& latent_f32,
+        const mx::array& static_dot_f32,
+        const mx::array& proj_bias_2d,
         const mx::array& music_emb,
         const mx::array& text_prefix,
-        float t_val,
+        const mx::array& t_emb,
         const std::optional<mx::array>& attn_mask,
         int audio_start,
-        int valid_end,
-        const std::optional<mx::array>& audio_valid_mask_2d) const {
-        int model_frames = latent_f32.shape(0);
-        mx::array target = target_proj_.forward(mx::astype(latent_f32, mx::bfloat16)); // [model_frames, 2048]
-        mx::array patches = mx::concatenate({target, static_feat}, 1);                 // [model_frames, 8192]
-        mx::array audio = mx::add(proj_in_.forward(patches), music_emb);               // [model_frames, 2048]
-
-        mx::array theta = mx::multiply(mx::array(t_val, mx::float32), sin_freqs_);
-        mx::array t_sin = mx::astype(
-            mx::expand_dims(mx::concatenate({mx::cos(theta), mx::sin(theta)}, 0), 0),
-            mx::bfloat16); // [1, 256]
-        mx::array t_emb = t_mlp_2_.forward(silu(t_mlp_0_.forward(t_sin))); // [1, 2048]
-
-        mx::array seq = mx::concatenate({text_prefix, t_emb, audio}, 0); // 2D [L_total, 2048] BF16!
+        int model_frames,
+        int valid_end_override = -1) const {
+        int L_total = audio_start + model_frames;
+        int valid_end = (valid_end_override > 0) ? valid_end_override : L_total;
+        mx::array audio = compute_audio_tokens(latent_f32, static_dot_f32, proj_bias_2d, music_emb);
+        mx::array seq = mx::concatenate({text_prefix, t_emb, audio}, 0); // [L_total, 2048] BF16
         mx::array norm_in = metal_ops::fused_offset_rms_norm(seq, backbone_layers_[0].input_layernorm);
         const size_t n_layers = backbone_layers_.size();
         for (size_t i = 0; i + 1 < n_layers; ++i) {
             auto [next_seq, next_norm] = backbone_layers_[i].forward_fused(
                 seq, norm_in, backbone_layers_[i + 1].input_layernorm,
-                attn_mask, audio_start, valid_end, zero_gdn_state_, use_metal4_, 0);
+                attn_mask, audio_start, valid_end, zero_gdn_state_, use_metal4_, 0, /*b_cfg=*/1);
             seq = std::move(next_seq);
             norm_in = std::move(next_norm);
         }
-        // Final layer: slice strictly to audio rows BEFORE gate_up + SwiGLU + down_proj + final_norm!
         auto [_unused_aud, audio_hidden] = backbone_layers_.back().forward_fused(
             seq, norm_in, final_norm_, attn_mask, audio_start, valid_end,
-            zero_gdn_state_, use_metal4_, model_frames);
+            zero_gdn_state_, use_metal4_, model_frames, /*b_cfg=*/1);
         (void)_unused_aud;
-        (void)audio_valid_mask_2d;
 
-        // Remember: proj_out.weight is [in=2048, out=2048] (NO transpose!)
         mx::array expanded = mx::add(mx::matmul(audio_hidden, proj_out_weight_), proj_out_bias_);
         return flow_head_.forward(expanded); // [model_frames, 128] BF16
+    }
+
+    std::pair<mx::array, mx::array> forward_backbone_guided2x(
+        const mx::array& latent_f32,
+        const mx::array& static_dot_f32,
+        const mx::array& proj_bias_2d,
+        const mx::array& music_emb,
+        const mx::array& text_cond,
+        const mx::array& text_null,
+        const mx::array& t_emb,
+        const std::optional<mx::array>& attn_mask,
+        int audio_start,
+        int model_frames,
+        int valid_end_override = -1) const {
+        int L_total = audio_start + model_frames;
+        int valid_end = (valid_end_override > 0) ? valid_end_override : L_total;
+        mx::array audio = compute_audio_tokens(latent_f32, static_dot_f32, proj_bias_2d, music_emb);
+        mx::array seq = mx::concatenate({text_cond, t_emb, audio, text_null, t_emb, audio}, 0); // [2 * L_total, 2048]
+        mx::array norm_in = metal_ops::fused_offset_rms_norm(seq, backbone_layers_[0].input_layernorm);
+        const size_t n_layers = backbone_layers_.size();
+        for (size_t i = 0; i + 1 < n_layers; ++i) {
+            auto [next_seq, next_norm] = backbone_layers_[i].forward_fused(
+                seq, norm_in, backbone_layers_[i + 1].input_layernorm,
+                attn_mask, audio_start, valid_end, zero_gdn_state_2x_, use_metal4_, 0, /*b_cfg=*/2);
+            seq = std::move(next_seq);
+            norm_in = std::move(next_norm);
+        }
+        auto [_unused_aud, audio_hidden_2x] = backbone_layers_.back().forward_fused(
+            seq, norm_in, final_norm_, attn_mask, audio_start, valid_end,
+            zero_gdn_state_2x_, use_metal4_, model_frames, /*b_cfg=*/2);
+        (void)_unused_aud;
+
+        mx::array expanded_2x = mx::add(mx::matmul(audio_hidden_2x, proj_out_weight_), proj_out_bias_);
+        mx::array out_2x = flow_head_.forward(expanded_2x); // [2 * model_frames, 128] BF16
+        return {
+            mx::slice(out_2x, {0, 0}, {model_frames, DIT_LATENT_DIM}),
+            mx::slice(out_2x, {model_frames, 0}, {2 * model_frames, DIT_LATENT_DIM})
+        };
     }
 };
 

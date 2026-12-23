@@ -125,8 +125,8 @@ inline mx::fast::CustomKernelFunction get_tensor_conv_kernel(
     }
 
     std::string src = R"(
-        const int height_val = meta[0];
-        const int positions_val = meta[1];
+        const int height_val = x_shape[1];
+        const int positions_val = x_shape[0] * height_val * x_shape[2];
         const uint3 block = threadgroup_position_in_grid;
         const uint group = simdgroup_index_in_threadgroup;
         const uint lane = thread_index_in_simdgroup;
@@ -240,7 +240,7 @@ inline mx::fast::CustomKernelFunction get_tensor_conv_kernel(
     replace_all_str(src, "OUT_CH", std::to_string(out_ch));
     replace_all_str(src, "IN_CH", std::to_string(in_ch));
 
-    std::vector<std::string> inputs = {"x", "w", "bias", "zeros", "meta"};
+    std::vector<std::string> inputs = {"x", "w", "bias", "zeros"};
     if (has_shortcut) inputs.push_back("shortcut");
     if (has_snake) {
         inputs.push_back("alpha");
@@ -454,7 +454,12 @@ struct SimdPhaseConv2d {
         int W = x_in.shape(2);
         int positions = B * H * W;
 
-        mx::array x = mx::contiguous(mx::astype(x_in, mx::float16));
+        auto as_fp16_c = [](const mx::array& a) -> mx::array {
+            return (a.dtype() == mx::float16 && a.flags().row_contiguous)
+                ? a
+                : mx::contiguous(mx::astype(a, mx::float16));
+        };
+        mx::array x = as_fp16_c(x_in);
         int sc_ch = has_shortcut ? shortcut->shape(-1) : out_channels;
         mx::Shape out_shape = {B, H, W, out_channels};
         std::vector<mx::Shape> out_shapes = has_snake_next
@@ -466,17 +471,15 @@ struct SimdPhaseConv2d {
 
         if (use_metal4_tensor && is_power_of_two(W) && (B <= 2) &&
             (in_channels % 32 == 0) && (out_channels % 32 == 0)) {
-            int32_t meta_vals[2] = {H, positions};
-            mx::array meta_arr(meta_vals, {2}, mx::int32);
-            std::vector<mx::array> inputs = {x, weight, bias, zeros, meta_arr};
-            if (has_shortcut) inputs.push_back(mx::contiguous(mx::astype(*shortcut, mx::float16)));
+            std::vector<mx::array> inputs = {x, weight, bias, zeros};
+            if (has_shortcut) inputs.push_back(as_fp16_c(*shortcut));
             if (has_snake) {
-                inputs.push_back(mx::contiguous(mx::astype(*alpha, mx::float16)));
-                inputs.push_back(mx::contiguous(mx::astype(*inv_beta, mx::float16)));
+                inputs.push_back(as_fp16_c(*alpha));
+                inputs.push_back(as_fp16_c(*inv_beta));
             }
             if (has_snake_next) {
-                inputs.push_back(mx::contiguous(mx::astype(*next_alpha, mx::float16)));
-                inputs.push_back(mx::contiguous(mx::astype(*next_inv_beta, mx::float16)));
+                inputs.push_back(as_fp16_c(*next_alpha));
+                inputs.push_back(as_fp16_c(*next_inv_beta));
             }
             auto m4_fn = metal4_tensor_ops::get_tensor_conv_kernel(
                 out_channels, group_out, in_channels, kernel_h, kernel_w,
@@ -494,14 +497,14 @@ struct SimdPhaseConv2d {
 
         // Portable M1-M5 `simdgroup_half8x8` path (supports arbitrary H & W)
         std::vector<mx::array> inputs = {x, weight, bias};
-        if (has_shortcut) inputs.push_back(mx::contiguous(mx::astype(*shortcut, mx::float16)));
+        if (has_shortcut) inputs.push_back(as_fp16_c(*shortcut));
         if (has_snake) {
-            inputs.push_back(mx::contiguous(mx::astype(*alpha, mx::float16)));
-            inputs.push_back(mx::contiguous(mx::astype(*inv_beta, mx::float16)));
+            inputs.push_back(as_fp16_c(*alpha));
+            inputs.push_back(as_fp16_c(*inv_beta));
         }
         if (has_snake_next) {
-            inputs.push_back(mx::contiguous(mx::astype(*next_alpha, mx::float16)));
-            inputs.push_back(mx::contiguous(mx::astype(*next_inv_beta, mx::float16)));
+            inputs.push_back(as_fp16_c(*next_alpha));
+            inputs.push_back(as_fp16_c(*next_inv_beta));
         }
         int phases = std::max(1, out_channels / std::max(1, sc_ch));
         auto kernel = metal_ops::get_simd_phase_conv_kernel(has_shortcut, has_snake, has_snake_next);
@@ -737,17 +740,17 @@ public:
         mx::clear_cache();
     }
 
-    mx::array decode(
+    std::vector<mx::array> decode_pieces(
         const mx::array& latent_in,
         size_t start_sample = 0,
         size_t end_sample = 0,
         bool first_piece_only = false) const {
-        mx::array latent = mx::astype(latent_in, mx::float32);
+        mx::array latent = (latent_in.dtype() == mx::float32) ? latent_in : mx::astype(latent_in, mx::float32);
         int total = latent.shape(0);
         size_t total_samples = static_cast<size_t>(total) * DEC_SAMPLES_PER_LATENT;
         size_t target_end = (end_sample == 0 || end_sample > total_samples) ? total_samples : end_sample;
         if (start_sample >= target_end || total <= 0) {
-            return mx::zeros({0, 2}, mx::float32);
+            return {};
         }
 
         const int hop = DEC_CHUNK_FRAMES - DEC_CHUNK_OVERLAP; // 96
@@ -793,6 +796,7 @@ public:
 
             mx::array chunk_lat = mx::slice(latent, {st, 0}, {st + chunk_len, 128});
             mx::array interleaved = decode_single_chunk(chunk_lat, local_start, local_end);
+            // Evaluate once per chunk (down from 8x/chunk!) so two 536MB block-7 buffers never overlap (+1.6 GiB saved!)
             mx::eval(interleaved);
             pieces.push_back(std::move(interleaved));
             position = abs_end;
@@ -801,7 +805,15 @@ public:
                 break;
             }
         }
+        return pieces;
+    }
 
+    mx::array decode(
+        const mx::array& latent_in,
+        size_t start_sample = 0,
+        size_t end_sample = 0,
+        bool first_piece_only = false) const {
+        auto pieces = decode_pieces(latent_in, start_sample, end_sample, first_piece_only);
         if (pieces.empty()) return mx::zeros({0, 2}, mx::float32);
         if (pieces.size() == 1) return pieces[0];
         mx::array full = mx::contiguous(mx::concatenate(pieces, 0));
@@ -836,15 +848,15 @@ private:
 
     static mx::array snake_2d_gpu(const mx::array& x, const mx::array& alpha, const mx::array& inv_beta) {
         static auto kernel = mx::fast::metal_kernel(
-            "ace_snake_per_frequency_dyn",
-            {"x", "alpha", "inverse_beta", "meta"},
+            "ace_snake_per_frequency_nmeta",
+            {"x", "alpha", "inverse_beta"},
             {"y"},
             R"(
                 uint index = thread_position_in_grid.x;
-                const uint sz = uint(meta[0]);
+                const uint ch = uint(x_shape[3]);
+                const uint bins = uint(x_shape[2]);
+                const uint sz = uint(x_shape[0]) * uint(x_shape[1]) * bins * ch;
                 if (index >= sz) return;
-                const uint ch = uint(meta[1]);
-                const uint bins = uint(meta[2]);
                 uint bin = (index / ch) % bins;
                 float value = float(x[index]);
                 float wave = metal::sin(value * float(alpha[bin]));
@@ -855,12 +867,9 @@ private:
             false);
 
         int size = static_cast<int>(x.size());
-        int channels = x.shape(-1);
-        int bins = x.shape(-2);
-        int32_t meta_vals[3] = {size, channels, bins};
-        mx::array meta_arr(meta_vals, {3}, mx::int32);
+        auto x_c = x.flags().row_contiguous ? x : mx::contiguous(x);
         auto outs = kernel(
-            {mx::contiguous(x), mx::contiguous(alpha), mx::contiguous(inv_beta), meta_arr},
+            {x_c, alpha, inv_beta},
             {x.shape()},
             {x.dtype()},
             {size, 1, 1},
@@ -1024,7 +1033,7 @@ private:
             act = mx::concatenate(a_halves, 0);
         }
 
-        // Evaluate per block so intermediate feature maps recycle immediately in Metal cache!
+        // Evaluate per block so intermediate feature maps stay resident in Apple Silicon SLC & recycle immediately!
         for (size_t idx = 1; idx < blocks_.size(); ++idx) {
             auto [nx, nact] = run_block(x, act, idx);
             mx::eval(nact.has_value() ? std::vector<mx::array>{nx, *nact} : std::vector<mx::array>{nx});

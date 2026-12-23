@@ -770,7 +770,7 @@ impl NativeMlxHandle {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn dit_generate_window(
+    pub fn dit_generate_window_gpu(
         &self,
         condition_id: i32,
         music_codes: &[i32],
@@ -783,6 +783,7 @@ impl NativeMlxHandle {
         cfg_scale: f32,
         dynamic_unpadded: bool,
         full_context: bool,
+        return_latents: bool,
         is_cancelled: Option<&dyn Fn() -> bool>,
     ) -> AceResult<DitWindowOutput> {
         #[cfg(has_mlx_native)]
@@ -804,6 +805,11 @@ impl NativeMlxHandle {
                 Some(s) if !s.is_empty() && overlap_frames > 0 => s.as_ptr(),
                 _ => std::ptr::null(),
             };
+            let out_lat_ptr: *mut *mut c_float = if return_latents {
+                &mut out_lat
+            } else {
+                std::ptr::null_mut()
+            };
 
             let rc = unsafe {
                 raw::acemusic_mlx_dit_generate_window(
@@ -822,7 +828,7 @@ impl NativeMlxHandle {
                     if full_context { 1 } else { 0 },
                     cb_fn,
                     cb_ud,
-                    &mut out_lat,
+                    out_lat_ptr,
                     &mut dit_sec,
                     err.as_mut_ptr(),
                     err.len(),
@@ -838,12 +844,14 @@ impl NativeMlxHandle {
             }
 
             let lat_len = music_codes.len() * 128;
-            let lat_vec = if !out_lat.is_null() && lat_len > 0 {
+            let lat_vec = if return_latents && !out_lat.is_null() && lat_len > 0 {
                 unsafe { std::slice::from_raw_parts(out_lat, lat_len) }.to_vec()
             } else {
                 Vec::new()
             };
-            unsafe { raw::acemusic_mlx_free_f32(out_lat) };
+            if !out_lat.is_null() {
+                unsafe { raw::acemusic_mlx_free_f32(out_lat) };
+            }
 
             Ok(DitWindowOutput {
                 latents_f32: lat_vec,
@@ -864,10 +872,44 @@ impl NativeMlxHandle {
                 cfg_scale,
                 dynamic_unpadded,
                 full_context,
+                return_latents,
                 is_cancelled,
             );
             Err(AceError::NativeUnavailable)
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dit_generate_window(
+        &self,
+        condition_id: i32,
+        music_codes: &[i32],
+        ref_latents: Option<&[f32]>,
+        overlap_frames: usize,
+        redo_frames: usize,
+        seed: u64,
+        sampler: DitSampler,
+        steps: i32,
+        cfg_scale: f32,
+        dynamic_unpadded: bool,
+        full_context: bool,
+        is_cancelled: Option<&dyn Fn() -> bool>,
+    ) -> AceResult<DitWindowOutput> {
+        self.dit_generate_window_gpu(
+            condition_id,
+            music_codes,
+            ref_latents,
+            overlap_frames,
+            redo_frames,
+            seed,
+            sampler,
+            steps,
+            cfg_scale,
+            dynamic_unpadded,
+            full_context,
+            true,
+            is_cancelled,
+        )
     }
 
     pub fn decode_last_latents(

@@ -927,7 +927,7 @@ pub(crate) fn run_pipeline(
                 steps
             ));
         }
-        let dit_out = mlx.dit_generate_window(
+        let dit_out = mlx.dit_generate_window_gpu(
             cond_id,
             &ms.all_codes,
             None,
@@ -939,6 +939,7 @@ pub(crate) fn run_pipeline(
             req.cfg_scale,
             /*dynamic_unpadded=*/ true,
             /*full_context=*/ true,
+            /*return_latents=*/ false,
             is_cancelled,
         )?;
         dit_total_sec += dit_out.dit_sec;
@@ -953,7 +954,7 @@ pub(crate) fn run_pipeline(
         emitter.emit(&dec_out.pcm_interleaved_f32, true);
     } else {
         // Streaming Pipeline (`do_fast_stream` starts at 256f + first_piece TTFA; `do_windowed` starts at full 768f window):
-        let mut known_latents: Vec<f32> = Vec::with_capacity(target_frames * 128);
+        // All window latents & overlap slices remain strictly GPU-resident in `AceMusicMlxHandle` (zero host copies)!
         let mut pending_pcm: Vec<f32> = Vec::new();
 
         // ---- Window 0 ----
@@ -968,7 +969,7 @@ pub(crate) fn run_pipeline(
                 steps
             ));
         }
-        let w0_dit = mlx.dit_generate_window(
+        let w0_dit = mlx.dit_generate_window_gpu(
             cond_id,
             &ms.all_codes[0..w0_end],
             None,
@@ -980,11 +981,11 @@ pub(crate) fn run_pipeline(
             req.cfg_scale,
             /*dynamic_unpadded=*/ w0_end < WINDOW_FRAMES,
             /*full_context=*/ false,
+            /*return_latents=*/ false,
             is_cancelled,
         )?;
         dit_total_sec += w0_dit.dit_sec;
         windows_rendered += 1;
-        known_latents.extend_from_slice(&w0_dit.latents_f32);
         let mut known_frames: usize = w0_end;
         let mut last_win_start: usize = 0;
 
@@ -1087,11 +1088,10 @@ pub(crate) fn run_pipeline(
                 ));
             }
 
-            let ref_slice = &known_latents[win_start * 128..known_frames * 128];
-            let w_dit = mlx.dit_generate_window(
+            let w_dit = mlx.dit_generate_window_gpu(
                 cond_id,
                 &ms.all_codes[win_start..win_end],
-                Some(ref_slice),
+                None,
                 overlap,
                 redo,
                 actual_seed,
@@ -1100,13 +1100,12 @@ pub(crate) fn run_pipeline(
                 req.cfg_scale,
                 /*dynamic_unpadded=*/ win_len < WINDOW_FRAMES,
                 /*full_context=*/ false,
+                /*return_latents=*/ false,
                 is_cancelled,
             )?;
             dit_total_sec += w_dit.dit_sec;
             windows_rendered += 1;
 
-            known_latents.truncate(win_start * 128);
-            known_latents.extend_from_slice(&w_dit.latents_f32);
             known_frames = win_end;
             last_win_start = win_start;
 

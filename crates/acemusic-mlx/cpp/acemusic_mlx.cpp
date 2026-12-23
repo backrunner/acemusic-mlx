@@ -471,7 +471,7 @@ int32_t acemusic_mlx_dit_generate_window(
     double* out_dit_sec,
     char* err_buf,
     size_t err_buf_len) {
-    if (!handle || !music_codes || !out_latents_f32) {
+    if (!handle || !music_codes) {
         write_err(err_buf, err_buf_len, "Null pointer in acemusic_mlx_dit_generate_window");
         return -1;
     }
@@ -480,13 +480,22 @@ int32_t acemusic_mlx_dit_generate_window(
         std::lock_guard<std::mutex> lock(handle->mu);
         handle->ensure_audio_models();
 
+        std::optional<mx::array> gpu_ref;
+        int ov = static_cast<int>(overlap_frames);
+        if (ov > 0 && ref_latents == nullptr && handle->last_latents.has_value()) {
+            int prev_frames = handle->last_latents->shape(0);
+            if (ov <= prev_frames) {
+                gpu_ref = mx::slice(*handle->last_latents, {prev_frames - ov, 0}, {prev_frames, acemusic::DIT_LATENT_DIM});
+            }
+        }
+
         auto t_dit0 = std::chrono::steady_clock::now();
         mx::array latents = handle->dit->generate_window(
             condition_id,
             music_codes,
             static_cast<int>(num_frames),
             ref_latents,
-            static_cast<int>(overlap_frames),
+            ov,
             static_cast<int>(redo_frames),
             seed,
             sampler,
@@ -495,16 +504,18 @@ int32_t acemusic_mlx_dit_generate_window(
             dynamic_unpadded != 0,
             full_context != 0,
             cancel_cb,
-            cancel_user_data);
+            cancel_user_data,
+            gpu_ref);
         double dit_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dit0).count();
         handle->last_latents = latents;
 
-        size_t lat_elems = latents.size();
-        float* lat_buf = static_cast<float*>(std::malloc(lat_elems * sizeof(float)));
-        if (!lat_buf) throw std::bad_alloc();
-        std::memcpy(lat_buf, latents.data<float>(), lat_elems * sizeof(float));
-
-        *out_latents_f32 = lat_buf;
+        if (out_latents_f32) {
+            size_t lat_elems = latents.size();
+            float* lat_buf = static_cast<float*>(std::malloc(lat_elems * sizeof(float)));
+            if (!lat_buf) throw std::bad_alloc();
+            std::memcpy(lat_buf, latents.data<float>(), lat_elems * sizeof(float));
+            *out_latents_f32 = lat_buf;
+        }
         if (out_dit_sec) *out_dit_sec = dit_s;
         return 0;
     } catch (const std::exception& e) {
@@ -536,20 +547,30 @@ int32_t acemusic_mlx_decode_last_latents(
         }
 
         auto t_dec0 = std::chrono::steady_clock::now();
-        mx::array pcm = handle->decoder->decode(
+        auto pieces = handle->decoder->decode_pieces(
             *handle->last_latents,
             decode_start_sample,
             decode_end_sample,
             first_piece_only != 0);
         double dec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
 
-        size_t pcm_frames = static_cast<size_t>(pcm.shape(0));
+        size_t pcm_frames = 0;
+        for (const auto& p : pieces) {
+            pcm_frames += static_cast<size_t>(p.shape(0));
+        }
         size_t pcm_elems = pcm_frames * 2;
         float* pcm_buf = nullptr;
         if (pcm_elems > 0) {
             pcm_buf = static_cast<float*>(std::malloc(pcm_elems * sizeof(float)));
             if (!pcm_buf) throw std::bad_alloc();
-            std::memcpy(pcm_buf, pcm.data<float>(), pcm_elems * sizeof(float));
+            float* dst = pcm_buf;
+            for (const auto& p : pieces) {
+                mx::array pc = p.flags().row_contiguous ? p : mx::contiguous(p);
+                if (!p.flags().row_contiguous) mx::eval(pc);
+                size_t n = static_cast<size_t>(pc.shape(0)) * 2;
+                std::memcpy(dst, pc.data<float>(), n * sizeof(float));
+                dst += n;
+            }
         }
 
         *out_pcm_interleaved_f32 = pcm_buf;

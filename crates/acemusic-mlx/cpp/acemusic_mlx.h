@@ -161,6 +161,9 @@ int32_t acemusic_mlx_render_window(
     size_t err_buf_len);
 
 // Run DiT Flow-Matching and retain the generated latents GPU-resident in `handle` for zero-copy decoding.
+// - `ref_latents`: optional [overlap_frames * 128] float32 buffer; if NULL while `overlap_frames > 0`,
+//   automatically slices the trailing `overlap_frames` directly on GPU from `handle`'s previous window latents!
+// - `out_latents_f32`: optional output pointer; pass NULL to keep latents strictly GPU-resident with zero host copy!
 // - `sampler`: AceDitSampler (0=midpoint [default], 1=ab3, 2=euler)
 // - `full_context`: 1 for official non-streaming whole-song DiT (arbitrary frame length, even-padded with mask_id=0);
 //                   0 for streaming window (1 <= num_frames <= 768).

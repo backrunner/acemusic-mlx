@@ -12,14 +12,25 @@ impl AceTokenizers {
         let lm_path = flash_dir.join("lm/tokenizer.json");
         let dit_path = flash_dir.join("dit/tokenizer/tokenizer.json");
 
-        let lm = Tokenizer::from_file(&lm_path).map_err(|e| {
-            AceError::Tokenizer(format!("Failed to load {}: {e}", lm_path.display()))
-        })?;
-        let dit = Tokenizer::from_file(&dit_path).map_err(|e| {
-            AceError::Tokenizer(format!("Failed to load {}: {e}", dit_path.display()))
-        })?;
+        let (lm_res, dit_res) = std::thread::scope(|s| {
+            let lm_handle = s.spawn(|| {
+                Tokenizer::from_file(&lm_path).map_err(|e| {
+                    AceError::Tokenizer(format!("Failed to load {}: {e}", lm_path.display()))
+                })
+            });
+            let dit = Tokenizer::from_file(&dit_path).map_err(|e| {
+                AceError::Tokenizer(format!("Failed to load {}: {e}", dit_path.display()))
+            });
+            let lm = lm_handle
+                .join()
+                .unwrap_or_else(|_| Err(AceError::Tokenizer("LM tokenizer load panicked".into())));
+            (lm, dit)
+        });
 
-        Ok(Self { lm, dit })
+        Ok(Self {
+            lm: lm_res?,
+            dit: dit_res?,
+        })
     }
 
     pub fn encode_lm(&self, text: &str) -> AceResult<Vec<i32>> {

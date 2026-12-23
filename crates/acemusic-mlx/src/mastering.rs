@@ -56,21 +56,38 @@ pub fn measure_integrated_lufs_48k(pcm_interleaved: &[f32]) -> Option<f32> {
     let mut hop_energies: Vec<f64> = Vec::with_capacity(frames / HOP + 4);
     let mut acc_power = 0.0f64;
     let mut in_hop = 0usize;
+    const INV_HOP: f64 = 1.0 / (HOP as f64);
 
-    for i in 0..frames {
-        let l = pcm_interleaved[i * 2] as f64;
-        let r = pcm_interleaved[i * 2 + 1] as f64;
-        if !l.is_finite() || !r.is_finite() {
-            continue;
-        }
-        let kl = s2_l.step(s1_l.step(l, B1, A1), B2, A2);
-        let kr = s2_r.step(s1_r.step(r, B1, A1), B2, A2);
-        acc_power += kl * kl + kr * kr;
-        in_hop += 1;
-        if in_hop == HOP {
-            hop_energies.push(acc_power / (HOP as f64));
-            acc_power = 0.0;
-            in_hop = 0;
+    // Fast bounds-check-free 100ms hop path (4800 stereo frames = 9600 f32s) when all samples are finite
+    let stereo_slice = &pcm_interleaved[..frames * 2];
+    for hop_chunk in stereo_slice.chunks(HOP * 2) {
+        if in_hop == 0 && hop_chunk.len() == HOP * 2 && hop_chunk.iter().all(|v| v.is_finite()) {
+            let mut hop_acc = 0.0f64;
+            for pair in hop_chunk.chunks_exact(2) {
+                let l = pair[0] as f64;
+                let r = pair[1] as f64;
+                let kl = s2_l.step(s1_l.step(l, B1, A1), B2, A2);
+                let kr = s2_r.step(s1_r.step(r, B1, A1), B2, A2);
+                hop_acc += kl * kl + kr * kr;
+            }
+            hop_energies.push(hop_acc * INV_HOP);
+        } else {
+            for pair in hop_chunk.chunks_exact(2) {
+                let l = pair[0] as f64;
+                let r = pair[1] as f64;
+                if !l.is_finite() || !r.is_finite() {
+                    continue;
+                }
+                let kl = s2_l.step(s1_l.step(l, B1, A1), B2, A2);
+                let kr = s2_r.step(s1_r.step(r, B1, A1), B2, A2);
+                acc_power += kl * kl + kr * kr;
+                in_hop += 1;
+                if in_hop == HOP {
+                    hop_energies.push(acc_power * INV_HOP);
+                    acc_power = 0.0;
+                    in_hop = 0;
+                }
+            }
         }
     }
     if hop_energies.len() < 4 {
@@ -213,4 +230,90 @@ pub fn write_wav_24bit_atomic(
     }
     std::fs::rename(&tmp_path, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_lufs_48k(pcm_interleaved: &[f32]) -> Option<f32> {
+        let frames = pcm_interleaved.len() / 2;
+        if frames == 0 {
+            return None;
+        }
+        const B1: [f64; 3] = [1.53512485958697, -2.69169618940638, 1.19839281085285];
+        const A1: [f64; 2] = [-1.69065929318241, 0.73248077421585];
+        const B2: [f64; 3] = [1.0, -2.0, 1.0];
+        const A2: [f64; 2] = [-1.99004745483398, 0.99007225036621];
+        const HOP: usize = 4_800;
+
+        let mut s1_l = BiquadState::default();
+        let mut s2_l = BiquadState::default();
+        let mut s1_r = BiquadState::default();
+        let mut s2_r = BiquadState::default();
+        let mut hop_energies: Vec<f64> = Vec::new();
+        let mut acc_power = 0.0f64;
+        let mut in_hop = 0usize;
+
+        for i in 0..frames {
+            let l = pcm_interleaved[i * 2] as f64;
+            let r = pcm_interleaved[i * 2 + 1] as f64;
+            if !l.is_finite() || !r.is_finite() {
+                continue;
+            }
+            let kl = s2_l.step(s1_l.step(l, B1, A1), B2, A2);
+            let kr = s2_r.step(s1_r.step(r, B1, A1), B2, A2);
+            acc_power += kl * kl + kr * kr;
+            in_hop += 1;
+            if in_hop == HOP {
+                hop_energies.push(acc_power / (HOP as f64));
+                acc_power = 0.0;
+                in_hop = 0;
+            }
+        }
+        if hop_energies.len() < 4 {
+            if in_hop > 0 {
+                hop_energies.push(acc_power / (in_hop as f64));
+            }
+            while hop_energies.len() < 4 && !hop_energies.is_empty() {
+                hop_energies.push(*hop_energies.last().unwrap());
+            }
+        }
+        let blocks: Vec<f64> = hop_energies
+            .windows(4)
+            .map(|w| 0.25 * (w[0] + w[1] + w[2] + w[3]))
+            .collect();
+        let abs_gate = 10.0f64.powf((-70.0 + 0.691) / 10.0);
+        let audible: Vec<f64> = blocks.into_iter().filter(|&e| e > abs_gate).collect();
+        if audible.is_empty() {
+            return None;
+        }
+        let mean_audible = audible.iter().sum::<f64>() / (audible.len() as f64);
+        let gated: Vec<f64> = audible.into_iter().filter(|&e| e >= mean_audible * 0.1).collect();
+        let mean_gated = gated.iter().sum::<f64>() / (gated.len() as f64);
+        Some((-0.691 + 10.0 * mean_gated.log10()) as f32)
+    }
+
+    #[test]
+    fn test_lufs_fast_path_matches_reference_exact() {
+        let frames = 48_000 * 3 + 1_237;
+        let mut pcm = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = (i as f32) / 48_000.0;
+            pcm.push(0.25 * (2.0 * std::f32::consts::PI * 440.0 * t).sin());
+            pcm.push(0.18 * (2.0 * std::f32::consts::PI * 660.0 * t).cos());
+        }
+        let fast = measure_integrated_lufs_48k(&pcm).expect("valid lufs");
+        let exact = reference_lufs_48k(&pcm).expect("valid ref lufs");
+        assert!((fast - exact).abs() <= 1e-6, "fast={fast} vs exact={exact}");
+
+        // Inject a non-finite sample mid-hop to exercise fallback seamlessly
+        pcm[9_999] = f32::NAN;
+        let fast_nan = measure_integrated_lufs_48k(&pcm).expect("valid lufs with nan");
+        let exact_nan = reference_lufs_48k(&pcm).expect("valid ref lufs with nan");
+        assert!(
+            (fast_nan - exact_nan).abs() <= 1e-6,
+            "fast_nan={fast_nan} vs exact_nan={exact_nan}"
+        );
+    }
 }
