@@ -509,14 +509,11 @@ inline std::tuple<mx::array, mx::array, mx::array> fused_sparse_topk_sample_devi
     int hist_take,
     const mx::array& draft_tokens_arr,
     int drafted,
-    float inv_temp,
     int top_k,
-    float top_p,
-    float penalty,
-    int window,
+    int window,                       // 0 disables the repetition penalty
     int first_offset,
     const mx::array& u_rand_1d,
-    const std::optional<mx::array>& pre_fmeta = std::nullopt) {
+    const mx::array& fmeta_arr) {     // [inv_temperature, top_p, repetition_penalty]
     static const std::string header = simd_header() + R"(
 inline uint ace_float_to_ord(float x) {
     if (metal::isnan(x)) return 0u;
@@ -1019,14 +1016,11 @@ inline float ace_apply_pen_bloom(
     else if (vocab > 65536 && top_k <= 64) G = 64;
     else G = std::clamp(4096 / std::max(1, top_k), 1, 64);
 
-    bool do_pen = (penalty != 1.0f && window > 0);
-    int token_len = do_pen ? (hist_take + drafted) : 0;
-    int has_pen_flag = (do_pen && token_len > 0) ? 1 : 0;
+    int token_len = window > 0 ? hist_take + drafted : 0;
+    int has_pen_flag = token_len > 0 ? 1 : 0;
 
     int32_t meta_vals[9] = {rows, vocab, top_k, hist_take, first_offset, window, token_len, has_pen_flag, G};
-    float fmeta_vals[3] = {inv_temp, top_p, penalty};
     mx::array meta_arr(meta_vals, {9}, mx::int32);
-    mx::array fmeta_arr = pre_fmeta.has_value() ? *pre_fmeta : mx::array(fmeta_vals, {3}, mx::float32);
 
     int is_bf16 = (logits_2d.dtype() == mx::bfloat16) ? 1 : 0;
     bool has_bias = add_bias_1d.has_value();
@@ -1059,37 +1053,6 @@ inline float ace_apply_pen_bloom(
         false,
         mx::Device::gpu);
     return {s2[0], s2[1], s2[2]};
-}
-
-inline std::tuple<mx::array, mx::array, mx::array> fused_sparse_topk_sample(
-    const mx::array& logits_2d,
-    const std::optional<mx::array>& add_bias_1d,
-    const std::vector<int32_t>& history_stage_indices,
-    const std::optional<mx::array>& draft_stage_arr,
-    int draft_avail,
-    float inv_temp,
-    int top_k,
-    float top_p,
-    float penalty,
-    int window,
-    int first_offset,
-    const mx::array& u_rand_1d,
-    const std::optional<mx::array>& pre_fmeta = std::nullopt) {
-    int rows = logits_2d.shape(0);
-    int drafted = std::max(0, std::min(first_offset + rows - 1, draft_avail));
-    bool do_pen = (penalty != 1.0f && window > 0);
-    int hist_take = do_pen ? std::min(window, static_cast<int>(history_stage_indices.size())) : 0;
-    int32_t dummy_tok = 0;
-    mx::array hist_arr = (do_pen && hist_take > 0)
-        ? mx::array(history_stage_indices.data() + (history_stage_indices.size() - hist_take), {hist_take}, mx::int32)
-        : mx::array(&dummy_tok, {1}, mx::int32);
-    mx::array draft_arr = (do_pen && draft_stage_arr.has_value() && drafted > 0)
-        ? ((*draft_stage_arr).dtype() == mx::int32 ? *draft_stage_arr : mx::astype(*draft_stage_arr, mx::int32))
-        : mx::array(&dummy_tok, {1}, mx::int32);
-    int eff_drafted = (do_pen && draft_stage_arr.has_value()) ? drafted : 0;
-    return fused_sparse_topk_sample_device(
-        logits_2d, add_bias_1d, hist_arr, hist_take, draft_arr, eff_drafted,
-        inv_temp, top_k, top_p, penalty, window, first_offset, u_rand_1d);
 }
 
 // 2c. Zero-JIT Sparse Leviathan/Chen Speculative Acceptance + Exact Residual Replacement Sampling
@@ -1215,6 +1178,15 @@ inline std::pair<mx::array, mx::array> fused_sparse_spec_accept(
     return {mx::squeeze(outs[0], 0), outs[1]};
 }
 
+// Each thread holds up to 16 projections in stage 1 and 28 candidates in
+// stage 2. Very large K on the plan/ABC heads requires the generic sampler.
+inline int markov_q8_groups(int vocab, int top_k) {
+    const int min_groups = (vocab + 4095) / 4096;
+    const int max_groups = 7168 / std::max(1, top_k);
+    if (min_groups > max_groups) return 0;
+    return std::clamp(vocab <= 65536 ? 65 : 140, min_groups, max_groups);
+}
+
 // 2d. Zero-JIT Fused Markov-W1 Lookup + Affine-Q8 Markov-W2 Dot + Base Logits Add + Bloom Penalty + 2-Stage Sparse Top-K!
 // Collapses 6-7 serial dependent launches per speculative draft token (take + qmm + add + pen + s1 + s2 + target_map)
 // into ONLY 2 launches (s1_markov_q8 + s2_merge_target) with ZERO intermediate [V] DRAM allocation!
@@ -1230,14 +1202,11 @@ inline std::tuple<mx::array, mx::array, mx::array, mx::array> fused_markov_q8_to
     int hist_take,
     const mx::array& draft_tokens_arr, // [>= drafted] int32 (zero concat with hist!)
     int drafted,
-    float inv_temp,
     int top_k,
-    float top_p,
-    float penalty,
-    int window,
+    int window,                       // 0 disables the repetition penalty
     int stage_is_music,
     const mx::array& u_rand_1d,
-    const std::optional<mx::array>& pre_fmeta = std::nullopt) {
+    const mx::array& fmeta_arr) {     // [inv_temperature, top_p, repetition_penalty]
     static const std::string header = simd_header() + R"(
 inline uint ace_mq_float_to_ord(float x) {
     if (metal::isnan(x)) return 0u;
@@ -1746,19 +1715,13 @@ inline float ace_mq_apply_pen_bloom(
     // Ensure (vocab + G - 1) / G <= 4096 (so n_batches <= 16 in S1) AND G * top_k <= 7168 (so t_cnt <= 28 in S2)!
     // For Music (32770): G=65 gives g_chunk=505 <= 512 -> EXACTLY 2 batches instead of 3!
     // For Plan (248077, K=50): G=140 gives g_chunk=1772 -> 7 batches instead of 8!
-    int min_g = (vocab + 4095) / 4096;
-    int max_g = std::max(min_g, 7168 / std::max(1, top_k));
-    int target_g = (vocab <= 65536) ? 65 : 140;
-    int G = std::clamp(target_g, min_g, max_g);
+    int G = markov_q8_groups(vocab, top_k);
 
-    bool do_pen = (penalty != 1.0f && window > 0);
-    int token_len = do_pen ? (hist_take + drafted) : 0;
-    int has_pen_flag = (do_pen && token_len > 0) ? 1 : 0;
+    int token_len = window > 0 ? hist_take + drafted : 0;
+    int has_pen_flag = token_len > 0 ? 1 : 0;
 
     int32_t meta_vals[9] = {row_idx, vocab, top_k, hist_take, window, token_len, has_pen_flag, G, stage_is_music};
-    float fmeta_vals[3] = {inv_temp, top_p, penalty};
     mx::array meta_arr(meta_vals, {9}, mx::int32);
-    mx::array fmeta_arr = pre_fmeta.has_value() ? *pre_fmeta : mx::array(fmeta_vals, {3}, mx::float32);
 
     auto s1 = k_s1(
         {base_logits_2d, prev_target_1d, markov_w1, mw2_w, mw2_s, mw2_b, hist_tokens_arr, draft_tokens_arr, meta_arr, fmeta_arr},
@@ -4069,6 +4032,72 @@ inline std::pair<mx::array, mx::array> fused_dit_refiner_h0_rmsnorm(
         false,
         mx::Device::gpu);
     return {outs[0], outs[1]};
+}
+
+// Pack the drafter [Q,K,V] or target [(Q,gate) x 8,K,V] projection directly
+// into attention layout. The target SDPA kernel reads gates from the original
+// projection. Q and K share one RoPE call after rounding back to the LM dtype.
+inline std::tuple<mx::array, mx::array, mx::array> fused_lm_qkv_norm_rope(
+    const mx::array& projection,
+    const mx::array& q_norm,
+    const mx::array& k_norm,
+    const mx::array& offset,
+    bool gated) {
+    if (projection.ndim() != 2 || projection.shape(1) != (gated ? 5120 : 3072) ||
+        q_norm.size() != 256 || k_norm.size() != 256) {
+        throw std::invalid_argument("Invalid LM QKV projection or norm shape");
+    }
+    static auto kernel = mx::fast::metal_kernel(
+        "ace_lm_qkv_norm_pack",
+        {"src", "q_scale", "k_scale"},
+        {"heads", "values"},
+        R"(
+            const uint group = threadgroup_position_in_grid.x;
+            const uint tid = thread_index_in_threadgroup;
+            const uint col = tid * 4;
+            const uint seq = src_shape[0];
+            const uint head = group / seq;
+            const uint row = group % seq;
+            const uint q_width = GATED ? 4096 : 2048;
+            const bool is_q = head < 8;
+            const uint start = is_q ? head * (q_width / 8) : q_width + (head - 8) * 256;
+            const uint base = row * (q_width + 1024) + start + col;
+
+            // One threadgroup per head and token. Preserve the FP32 reduction
+            // order of RMSNorm with four consecutive components per lane.
+            float4 x = float4(src[base], src[base + 1], src[base + 2], src[base + 3]);
+            float power = 0.0f;
+            for (uint j = 0; j < 4; ++j) power += x[j] * x[j];
+            const float partial = simd_sum(power);
+            threadgroup float sums[2];
+            if ((tid & 31) == 0) sums[tid / 32] = partial;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float gain = metal::precise::rsqrt((sums[0] + sums[1]) * (1.0f / 256.0f) + 1e-6f);
+            const uint dst = group * 256 + col;
+            for (uint j = 0; j < 4; ++j) {
+                const float scale = is_q ? float(q_scale[col + j]) : float(k_scale[col + j]);
+                heads[dst + j] = T((x[j] * gain) * scale);
+                if (!is_q) values[dst + j - 8 * seq * 256] = src[base + 512 + j];
+            }
+        )",
+        simd_header(),
+        true,
+        false);
+
+    const int seq = projection.shape(0);
+    auto packed = kernel(
+        {projection, q_norm, k_norm},
+        {{1, 10, seq, 256}, {1, 2, seq, 256}},
+        {projection.dtype(), projection.dtype()},
+        {seq * 10 * 64, 1, 1},
+        {64, 1, 1},
+        {{"GATED", static_cast<int>(gated)}, {"T", projection.dtype()}},
+        std::nullopt,
+        false,
+        mx::Device::gpu);
+    auto qk = mx::fast::rope(packed[0], gated ? 64 : 256, false, 1e7f, 1.0f, offset);
+    auto heads = mx::split(qk, mx::Shape{8}, 1);
+    return {heads[0], heads[1], packed[1]};
 }
 
 // 5c. Zero-JIT Single-Dispatch LM/Drafter FP32-Accumulated RMSNorm (hidden=2048, direct `w`, bit-exact 0.000000!)

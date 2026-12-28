@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <list>
 #include <optional>
@@ -313,6 +314,12 @@ struct DitPreparedCondition {
 
 class AceDitEngine {
 public:
+    // Compiled backbone functions capture this engine's immutable weights.
+    AceDitEngine(const AceDitEngine&) = delete;
+    AceDitEngine& operator=(const AceDitEngine&) = delete;
+    AceDitEngine(AceDitEngine&&) = delete;
+    AceDitEngine& operator=(AceDitEngine&&) = delete;
+
     AceDitEngine(
         const fs::path& dit_dir,
         bool text_encoders_on_demand = false,
@@ -714,6 +721,8 @@ public:
 
         std::optional<mx::array> apg_momentum_buf;
         int eval_cursor = 0;
+        const bool guided = cfg_scale > 1.0f;
+        auto backbone = backbone_for_window({audio_start, model_frames, valid_end, guided}, attn_mask, n_evals);
 
         auto eval_velocity = [&](mx::array x_state, bool is_midpoint) -> mx::array {
             float t_val = eval_ts[eval_cursor];
@@ -728,13 +737,12 @@ public:
                 x_state = mx::concatenate({interp, tail}, 0);
             }
 
-            mx::array pred{0.0f};
-            if (cfg_scale > 1.0f) {
-                auto [p_bf16, u_bf16] = forward_backbone_guided2x(
-                    x_state, static_dot_f32, proj_bias_2d, music_emb, cond.text, cond.null, t_emb,
-                    attn_mask, audio_start, model_frames, valid_end);
-                pred = mx::astype(p_bf16, mx::float32);
-                mx::array uncond = mx::astype(u_bf16, mx::float32);
+            BackboneArrays inputs{x_state, static_dot_f32, proj_bias_2d, music_emb, cond.text, t_emb};
+            if (guided) inputs.push_back(cond.null);
+            auto prediction = backbone(inputs);
+            auto pred = mx::astype(prediction[0], mx::float32);
+            if (guided) {
+                auto uncond = mx::astype(prediction[1], mx::float32);
                 mx::array diff = mx::subtract(pred, uncond);
                 if (apg_momentum_buf.has_value()) {
                     diff = mx::add(diff, mx::multiply(mx::array(-0.75f, mx::float32), *apg_momentum_buf));
@@ -751,12 +759,6 @@ public:
                 auto parallel = mx::multiply(mx::sum(mx::multiply(clipped, unit), 0, true), unit);
                 auto ortho = mx::subtract(clipped, parallel);
                 pred = mx::add(pred, mx::multiply(mx::array(cfg_scale - 1.0f, mx::float32), ortho));
-            } else {
-                pred = mx::astype(
-                    forward_backbone_single(
-                        x_state, static_dot_f32, proj_bias_2d, music_emb, cond.text, t_emb,
-                        attn_mask, audio_start, model_frames, valid_end),
-                    mx::float32);
             }
 
             return (frames < model_frames) ? mx::multiply(pred, valid_f32) : pred;
@@ -940,6 +942,49 @@ private:
     mx::array sin_freqs_{0.0f};
 
     std::vector<DitBackboneLayer> backbone_layers_;
+
+    using BackboneArrays = std::vector<mx::array>;
+    using BackboneFn = std::function<BackboneArrays(const BackboneArrays&)>;
+    struct BackboneLayout {
+        int audio_start;
+        int model_frames;
+        int valid_end;
+        bool guided;
+        bool operator==(const BackboneLayout&) const = default;
+    };
+    std::list<std::pair<BackboneLayout, BackboneFn>> backbone_lru_;
+
+    BackboneFn backbone_for_window(
+        BackboneLayout layout, const std::optional<mx::array>& mask, int n_evals) {
+        // Only the backbone repeats. Pass all conditions, music, timestep and
+        // latent data explicitly, keeping APG and overlap state in the solver.
+        // Inputs are x, static projection, bias, music, text, timestep and optional null text.
+        auto forward = [this, layout, mask](const BackboneArrays& in) -> BackboneArrays {
+            const auto [start, frames, end, guided] = layout;
+            if (guided) {
+                auto [pred, uncond] = forward_backbone_guided2x(
+                    in[0], in[1], in[2], in[3], in[4], in[6], in[5], mask, start, frames, end);
+                return {std::move(pred), std::move(uncond)};
+            }
+            return {forward_backbone_single(
+                in[0], in[1], in[2], in[3], in[4], in[5], mask, start, frames, end)};
+        };
+
+        // Padded windows have a request-specific mask. A single evaluation
+        // cannot amortize tracing, so both cases use the eager path.
+        if (mask || n_evals == 1) return forward;
+        for (auto it = backbone_lru_.begin(); it != backbone_lru_.end(); ++it) {
+            if (it->first == layout) {
+                backbone_lru_.splice(backbone_lru_.begin(), backbone_lru_, it);
+                return it->second;
+            }
+        }
+        // Cover the first, full and final windows without accumulating a
+        // specialization for every text length and duration in a long-lived engine.
+        if (backbone_lru_.size() >= 3) backbone_lru_.pop_back();
+        backbone_lru_.emplace_front(layout, mx::compile(forward));
+        return backbone_lru_.front().second;
+    }
 
     using TokenVec = std::vector<int32_t>;
     std::list<std::pair<TokenVec, mx::array>> prompt_lru_;

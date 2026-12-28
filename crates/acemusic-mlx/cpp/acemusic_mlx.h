@@ -50,7 +50,7 @@ typedef struct {
     float repetition_penalty;
     int32_t repetition_window;
     uint64_t seed;
-    int32_t draft_cap;            // <= 0 uses optimal stage default (7 for plan/abc, 4 for music)
+    int32_t draft_cap;            // <= 0 uses the stage default (7 for plan/abc, 5 for music)
     int32_t reset_stage_history;  // 1 when entering a new stage, 0 when continuing chunked music sampling
     const int32_t* stop_token_ids;
     size_t num_stop_token_ids;
