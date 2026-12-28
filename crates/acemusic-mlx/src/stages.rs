@@ -229,11 +229,7 @@ fn given_plan_prefix(text: &str, given: &BTreeMap<&str, String>) -> Option<Strin
             let trimmed = line.trim();
             if let Some((k, v)) = trimmed.split_once(':') {
                 let key = k.trim();
-                if !key.is_empty()
-                    && key
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b == b'_')
-                {
+                if !key.is_empty() && key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
                     fields.push((offset, key.to_string(), strip_yaml_quotes(v)));
                 }
             }
@@ -245,11 +241,7 @@ fn given_plan_prefix(text: &str, given: &BTreeMap<&str, String>) -> Option<Strin
         let trimmed = text[offset..].trim();
         if let Some((k, v)) = trimmed.split_once(':') {
             let key = k.trim();
-            if !key.is_empty()
-                && key
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b == b'_')
-            {
+            if !key.is_empty() && key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
                 fields.push((offset, key.to_string(), strip_yaml_quotes(v)));
             }
         }
@@ -319,11 +311,7 @@ fn parse_cot_plan(
         if !is_indented {
             if let Some((k, v)) = trimmed.split_once(':') {
                 let key = k.trim().to_ascii_lowercase();
-                if !key.is_empty()
-                    && key
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b == b'_')
-                {
+                if !key.is_empty() && key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
                     let val = v.trim().to_string();
                     kv.insert(key.clone(), val);
                     current_key = Some(key);
@@ -637,7 +625,12 @@ pub(crate) fn run_pipeline(
         given_fields.insert("bpm", format!("{}", b.round() as u32));
     }
     given_fields.insert("duration", format!("{}", target_dur.round() as u32));
-    if let Some(ks) = req.keyscale.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(ks) = req
+        .keyscale
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         given_fields.insert("keyscale", ks.to_string());
     }
     if req.instrumental || is_instrumental_lyric(clean_lyrics) {
@@ -958,7 +951,11 @@ pub(crate) fn run_pipeline(
         let mut pending_pcm: Vec<f32> = Vec::new();
 
         // ---- Window 0 ----
-        let w0_cap = if do_windowed { WINDOW_FRAMES } else { CONTEXT_FRAMES };
+        let w0_cap = if do_windowed {
+            WINDOW_FRAMES
+        } else {
+            CONTEXT_FRAMES
+        };
         let w0_end = ms.all_codes.len().min(w0_cap);
         let w0_is_last = ms.lm_finished && w0_end == ms.all_codes.len();
         if let Some(p) = on_progress.as_deref_mut() {
@@ -1001,8 +998,8 @@ pub(crate) fn run_pipeline(
                 (0usize, w0_end)
             } else {
                 let next_win_start = w0_end.saturating_sub(CONTEXT_FRAMES);
-                let nc = (next_win_start + 112)
-                    .min(w0_end.saturating_sub(DEFAULT_REDO_FRAMES + 16));
+                let nc =
+                    (next_win_start + 112).min(w0_end.saturating_sub(DEFAULT_REDO_FRAMES + 16));
                 let hold_end = (nc + 16).min(w0_end.saturating_sub(DEFAULT_REDO_FRAMES));
                 (hold_end * SAMPLES_PER_FRAME, nc)
             };
@@ -1011,7 +1008,8 @@ pub(crate) fn run_pipeline(
             if w0_is_last {
                 emitter.emit(&w0_dec.pcm_interleaved_f32, true);
             } else {
-                let split_idx = (next_committed * SAMPLES_PER_FRAME * 2).min(w0_dec.pcm_interleaved_f32.len());
+                let split_idx =
+                    (next_committed * SAMPLES_PER_FRAME * 2).min(w0_dec.pcm_interleaved_f32.len());
                 emitter.emit(&w0_dec.pcm_interleaved_f32[..split_idx], false);
                 pending_pcm.extend_from_slice(&w0_dec.pcm_interleaved_f32[split_idx..]);
             }
@@ -1063,7 +1061,8 @@ pub(crate) fn run_pipeline(
                 // directly from the GPU-resident latents so zero frames are dropped!
                 pending_pcm.clear();
                 if committed_frames < known_frames {
-                    let tail_start = committed_frames.saturating_sub(last_win_start) * SAMPLES_PER_FRAME;
+                    let tail_start =
+                        committed_frames.saturating_sub(last_win_start) * SAMPLES_PER_FRAME;
                     let tail = mlx.decode_last_latents(tail_start, 0, false)?;
                     dec_total_sec += tail.decoder_sec;
                     emitter.emit(&tail.pcm_interleaved_f32, true);
@@ -1113,7 +1112,8 @@ pub(crate) fn run_pipeline(
                 return Err(AceError::Cancelled);
             }
 
-            let decode_start_sample = committed_frames.saturating_sub(win_start) * SAMPLES_PER_FRAME;
+            let decode_start_sample =
+                committed_frames.saturating_sub(win_start) * SAMPLES_PER_FRAME;
             // For non-final windows, stop decoding at `next_win_start + 112 + 16`:
             // - Emits cleanly up to `next_win_start + 112` (so next window skips its Chunk 0!)
             // - Retains 16 locked frames (`0.64s`) as `pending_pcm` for seamless locked crossfade
@@ -1208,7 +1208,8 @@ mod tests {
         given.insert("duration", "36".to_string());
         given.insert("language", "zxx".to_string());
 
-        let fixed = given_plan_prefix(raw, &given).expect("duration mismatch should trigger prefix");
+        let fixed =
+            given_plan_prefix(raw, &given).expect("duration mismatch should trigger prefix");
         assert!(fixed.contains("against warm vinyl crackle"));
         assert!(fixed.ends_with("duration: 36\n"));
 

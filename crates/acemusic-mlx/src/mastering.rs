@@ -289,7 +289,10 @@ mod tests {
             return None;
         }
         let mean_audible = audible.iter().sum::<f64>() / (audible.len() as f64);
-        let gated: Vec<f64> = audible.into_iter().filter(|&e| e >= mean_audible * 0.1).collect();
+        let gated: Vec<f64> = audible
+            .into_iter()
+            .filter(|&e| e >= mean_audible * 0.1)
+            .collect();
         let mean_gated = gated.iter().sum::<f64>() / (gated.len() as f64);
         Some((-0.691 + 10.0 * mean_gated.log10()) as f32)
     }
